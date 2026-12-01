@@ -240,3 +240,65 @@ test("publish: an npm registry failure is 'unknown' and refused, only an E404 is
   assert.match(resolve, /E404/, "the not-yet-published case is recognised by npm's own error code");
   assert.match(resolve, /NPM=unknown|NPM="unknown"/, "anything else is unknown, which the gate refuses");
 });
+
+// ---- publish.yml: the registry step must not race npm's propagation ----
+//
+// 0.56.4 and 0.56.5 both 400'd at the registry with "version ... was not found
+// (status: 404)": `npm publish` had returned, npm was not serving it yet.
+
+function runWaitStep(curlSucceedsOnAttempt: number | null, attempts = 4) {
+  const wait = step(load("publish.yml"), "publish", "Wait for npm to serve the version");
+  const dir = mkdtempSync(path.join(os.tmpdir(), "npm-wait-"));
+  const bin = path.join(dir, "bin");
+  const count = path.join(dir, "count");
+  mkdirSync(bin);
+  writeFileSync(count, "0");
+  writeFileSync(
+    path.join(bin, "curl"),
+    `#!/bin/sh
+n=$(($(cat "${count}") + 1)); echo "$n" > "${count}"
+echo "$*" >> "${dir}/urls"
+${curlSucceedsOnAttempt === null ? "exit 22" : `[ "$n" -ge ${curlSucceedsOnAttempt} ] && exit 0; exit 22`}
+`,
+  );
+  chmodSync(path.join(bin, "curl"), 0o755);
+  writeFileSync(path.join(bin, "sleep"), "#!/bin/sh\nexit 0\n");
+  chmodSync(path.join(bin, "sleep"), 0o755);
+  const r = spawnSync("bash", ["-e", "-c", wait.run!], {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, VERSION: "9.9.9", ATTEMPTS: String(attempts), INTERVAL: "0" },
+    encoding: "utf8",
+  });
+  const calls = Number(readFileSync(count, "utf8").trim());
+  const urls = readFileSync(path.join(dir, "urls"), "utf8");
+  rmSync(dir, { recursive: true, force: true });
+  return { ...r, calls, urls };
+}
+
+test("publish: the registry step waits for npm, and both are gated on the registry being behind", () => {
+  const steps = load("publish.yml").jobs.publish.steps;
+  const npmIdx = steps.findIndex((s) => s.name === "Publish to npm");
+  const waitIdx = steps.findIndex((s) => s.name === "Wait for npm to serve the version");
+  const regIdx = steps.findIndex((s) => s.name === "Stamp + publish server.json to MCP registry");
+  assert.ok(npmIdx > -1 && waitIdx > npmIdx && regIdx > waitIdx, "order must be npm publish → wait → registry publish");
+  assert.equal(steps[waitIdx]!.if, "steps.v.outputs.pkg != steps.v.outputs.reg");
+});
+
+test("publish: the wait passes once npm serves the version, probing the per-version URL", () => {
+  const r = runWaitStep(3);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(r.calls, 3);
+  assert.match(r.urls, /https:\/\/registry\.npmjs\.org\/@blockrun\/mcp\/9\.9\.9/);
+});
+
+test("publish: npm never serving the version is a red step, not a registry 400", () => {
+  const r = runWaitStep(null, 4);
+  assert.notEqual(r.status, 0);
+  assert.equal(r.calls, 4, "it must use every attempt before giving up");
+  assert.match(r.stdout, /never served @blockrun\/mcp@9\.9\.9/);
+});
+
+test("publish: the registry publish retries only the npm-not-found rejection", () => {
+  const run = step(load("publish.yml"), "publish", "Stamp + publish server.json to MCP registry").run ?? "";
+  assert.match(run, /grep -q "was not found"/, "a duplicate-version or auth 400 must not be retried");
+  assert.match(run, /exit 1/);
+});
