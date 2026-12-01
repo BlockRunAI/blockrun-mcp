@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.56.5
+
+### Changed — Gemini 2.5 retires; 3.5 Flash-Lite takes its tier slots
+
+- Google retired Gemini 2.5 on 2026-12-01, and the gateways now answer
+  `google/gemini-2.5-flash` with `google/gemini-3.5-flash-lite` (same
+  $0.30/$2.50 per 1M) and `google/gemini-2.5-pro` with
+  `google/gemini-3.8-flash`. The `fast` and `cheap` tiers ask for
+  `google/gemini-3.5-flash-lite` by name, and `fast` no longer lists it twice.
+  Pinned 2.5 calls keep their price rows, which cover the redirect target.
+
 ## 0.56.4
 
 ### Fixed — Gemini 4 Argon and Carbon reserve at $4/$20
