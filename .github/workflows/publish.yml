@@ -167,13 +167,55 @@ jobs:
           sudo mv mcp-publisher /usr/local/bin/
           rm -f "$tarball" checksums.txt
 
+      # The registry validates the package against npm, and `npm publish`
+      # returning is not npm SERVING the version: the registry step ran seconds
+      # later and 400'd with "version '0.56.5' was not found (status: 404)" on
+      # both 0.56.4 and 0.56.5 (2026-11-30, 2026-12-01). Each left the registry
+      # a version behind until someone re-dispatched the workflow by hand.
+      # Wait on the exact URL the registry fetches. Not gated on the npm step:
+      # a re-run where npm was already published passes the first probe.
+      - name: Wait for npm to serve the version
+        if: steps.v.outputs.pkg != steps.v.outputs.reg
+        env:
+          VERSION: ${{ steps.v.outputs.pkg }}
+          ATTEMPTS: "30"
+          INTERVAL: "10"
+        run: |
+          url="https://registry.npmjs.org/@blockrun/mcp/${VERSION}"
+          i=1
+          while [ "$i" -le "$ATTEMPTS" ]; do
+            if curl -fsS -o /dev/null "$url" 2>/dev/null; then
+              echo "npm serves @blockrun/mcp@${VERSION} (attempt $i)"
+              exit 0
+            fi
+            echo "npm does not serve ${VERSION} yet (attempt $i/$ATTEMPTS)"
+            i=$((i + 1))
+            if [ "$i" -le "$ATTEMPTS" ]; then sleep "$INTERVAL"; fi
+          done
+          echo "::error::npm never served @blockrun/mcp@${VERSION} at ${url} — the registry would reject it; re-run the job once it does"
+          exit 1
+
       - name: Stamp + publish server.json to MCP registry
         if: steps.v.outputs.pkg != steps.v.outputs.reg
         run: |
           node scripts/stamp-server-json.mjs
           mcp-publisher validate
           mcp-publisher login github-oidc
-          mcp-publisher publish
+          # The registry's npm lookup can hit a different CDN edge than the
+          # wait above, so retry that one rejection — and only that one.
+          for attempt in 1 2 3; do
+            if out=$(mcp-publisher publish 2>&1); then
+              echo "$out"
+              break
+            fi
+            echo "$out"
+            if [ "$attempt" -lt 3 ] && printf '%s' "$out" | grep -q "was not found"; then
+              echo "registry does not see the npm version yet — retrying in 30s"
+              sleep 30
+              continue
+            fi
+            exit 1
+          done
           echo "Published $(node -p "require('./package.json').name")@${{ steps.v.outputs.pkg }} to the MCP registry"
 
       - name: Skip registry (already published)
