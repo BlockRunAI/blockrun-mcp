@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.58.0
+
+### Changed — @blockrun/llm 4.6.2
+
+The SDK's signers now refuse a 402 amount that is not a plain decimal string
+(an array, hex, padded or exponent form) before anything is signed — a second
+guard behind this server's own strict amount reader.
+
 ### Changed — reserves follow the gateway's removal of the 5% fees
 
 On 2026-11-30 the gateway removed the 5% chat platform fee and the 5% media
