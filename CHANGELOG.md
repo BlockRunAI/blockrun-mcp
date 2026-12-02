@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.58.1
+
+### Changed — @blockrun/llm 4.6.3
+
+The SDK's Solana batch-settlement path now applies the strict amount check
+with or without `maxCostPerCall`.
+
 ### Fixed — a job the gateway already billed is always booked, and a call pays on the rail it was priced on
 
 Found in a post-release review of 0.58.0.
