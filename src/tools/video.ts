@@ -12,6 +12,8 @@ import { JobFailedError, pollTimeoutFor } from "../utils/poll.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
+import { mediaMarkup } from "../utils/media-markup.js";
+import { activeRail } from "../utils/rail.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl, type PaymentChain } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -79,7 +81,13 @@ export const VIDEO_MAX_WAIT_SECONDS = SOLANA_VIDEO_TOTAL_BUDGET_MS / 1000;
 // short, up to $0.021 on a 30s clip). Do not store a display per-second rate
 // here: /v1/models publishes those FLOORED to 3dp, which is exactly the wrong
 // direction for a budget gate.
-const VIDEO_MARGIN = 1.05;
+//
+// 1.0 SINCE 2026-11-30: the gateway dropped the 5% media markup on token-priced
+// video too (blockrun 87192b87, PF-11/PF-16 in
+// specs/2026-11-30-remove-platform-fee.md). verify:prices then found every
+// Seedance row reserving ~5% above the live quote. Kept as a factor so a
+// reinstated markup is one number.
+const VIDEO_MARGIN = 1.0;
 
 // Rate card. Seedance per-1M-token rates were cut by token360 and repriced
 // upstream on 2026-08-07 alongside the 2.5 launch (1.5-pro 4.32→3.108,
@@ -340,7 +348,7 @@ const GROK_RESOLUTIONS: Record<string, { resolutions: Set<string>; note: string 
  * model's own ceiling (15.2s on the 2.0 family, 30.2s on 2.5). See
  * REFERENCE_TOKENS_PER_SECOND.
  */
-export function estimateVideoCost(model: string, durationSeconds?: number, resolution?: string, references: { videos?: number; audios?: number } = {}): number {
+export function estimateVideoCost(model: string, durationSeconds?: number, resolution?: string, references: { videos?: number; audios?: number } = {}, rail?: string): number {
   // Validated BEFORE the model dispatch below, not inside the Seedance branch.
   // Sitting inside it made the check fail OPEN for every other model: grok
   // (and sora, before it was retired) fell through to its own table, so a
@@ -387,7 +395,8 @@ export function estimateVideoCost(model: string, durationSeconds?: number, resol
     // the one rate actually measured.
     const tokens = seconds * SEEDANCE_TOKENS_PER_SECOND * RESOLUTION_TOKEN_FACTOR[res]
       + referenceSeconds * REFERENCE_TOKENS_PER_SECOND * Math.max(RESOLUTION_TOKEN_FACTOR[res], 1);
-    return withTxFee((tokens * SEEDANCE_PRICE_PER_MTOKENS[model] / 1_000_000) * VIDEO_MARGIN);
+    // Arc still adds the 5% media markup (utils/media-markup.ts).
+    return withTxFee((tokens * SEEDANCE_PRICE_PER_MTOKENS[model] / 1_000_000) * VIDEO_MARGIN * mediaMarkup(rail));
   }
 
   if (Object.hasOwn(GROK_PRICE_PER_SECOND, model)) {
@@ -472,7 +481,7 @@ export function videoPreflight(args: {
   seed?: number;
   watermark?: boolean;
   return_last_frame?: boolean;
-}): Preflight<{ model: string; billedSeconds: number; hasResolutionTable: boolean }> {
+}, rail?: string): Preflight<{ model: string; billedSeconds: number; hasResolutionTable: boolean }> {
   const {
     model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url,
     reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format,
@@ -619,7 +628,7 @@ export function videoPreflight(args: {
   // is), so text-to-video and image-to-video share one per-second rate.
   let usd: number;
   try {
-    usd = estimateVideoCost(selectedModel, billedSeconds, resolution, { videos: reference_videos?.length, audios: reference_audios?.length });
+    usd = estimateVideoCost(selectedModel, billedSeconds, resolution, { videos: reference_videos?.length, audios: reference_audios?.length }, rail);
   } catch (err) {
     return refuse(err instanceof Error ? err.message : String(err));
   }
@@ -715,7 +724,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
       try {
         // Every pre-gate check that needs no I/O, and the reserve — shared with
         // blockrun_quote (videoPreflight above).
-        const pre = videoPreflight({ model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame });
+        const pre = videoPreflight({ model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame }, activeRail());
         if (!pre.ok) return { content: [{ type: "text" as const, text: formatError(pre.reason) }], isError: true };
         const { model: selectedModel, billedSeconds } = pre;
 

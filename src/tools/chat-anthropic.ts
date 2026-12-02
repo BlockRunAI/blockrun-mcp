@@ -50,6 +50,8 @@ import type { BudgetState } from "../types.js";
  *      the gateway's platform fee before the floor (CHAT_PLATFORM_FEE_PERCENT,
  *      PF-3/PF-4 — /v1/messages included). Without it this booked ~4.5% under
  *      every native settlement and verify:prices blamed OUTPUT_QUOTE_FACTOR.
+ *      The fee is 0 since 2026-11-30 (blockrun 87192b87, PF-10); the factor
+ *      stays in the formula at 1, so a reinstated fee is one constant.
  *
  * Net effect measured (2026-08-13, factor 0.1): a claude-opus-5 call with the
  * default max_tokens settled $0.003660 and the old path booked $0.03 for it —
@@ -57,17 +59,17 @@ import type { BudgetState } from "../types.js";
  * allowance.
  *
  * The formula below is the gateway's, mirrored. Verified against live unpaid 402
- * quotes (exact scheme) on /v1/messages, 2026-11-23, factor 1 (blockrun#954)
- * with the 5% platform fee — accurate to +0.2% across a 100x span of prompt
- * sizes and both price tiers, erring high (+0.6% on the smallest opus quote,
- * where the fixed envelope overhead is a larger share):
+ * quotes (exact scheme) on /v1/messages, 2026-12-02, factor 1 (blockrun#954),
+ * no platform fee (removed 2026-11-30) — accurate to +0.2% across a 100x span
+ * of prompt sizes and both price tiers, erring high (+0.6% on the smallest
+ * opus quote, where the fixed envelope overhead is a larger share):
  *
- *   opus-5  "hi"   max_tokens 1024 -> quoted 27970    reconstructed 27991
- *   opus-5  "hi"   max_tokens 4096 -> quoted 108610   reconstructed 108631
- *   opus-5  "hi"   max_tokens  100 -> quoted 3715     reconstructed 3736
- *   opus-5   10k   max_tokens 1024 -> quoted 53164    reconstructed 53227
- *   opus-5  100k   max_tokens 1024 -> quoted 279964   reconstructed 280390
- *   haiku   "hi"   max_tokens 1024 -> quoted 6394     reconstructed 6399
+ *   opus-5  "hi"   max_tokens 1024 -> quoted 26685    reconstructed 26705
+ *   opus-5  "hi"   max_tokens 4096 -> quoted 103485   reconstructed 103505
+ *   opus-5  "hi"   max_tokens  100 -> quoted 3585     reconstructed 3605
+ *   opus-5   10k   max_tokens 1024 -> quoted 50680    reconstructed 50740
+ *   opus-5  100k   max_tokens 1024 -> quoted 266680   reconstructed 267085
+ *   haiku   "hi"   max_tokens 1024 -> quoted 6137     reconstructed 6141
  *   haiku   "hi"   max_tokens  100 -> quoted 2000     reconstructed 2000  (floor)
  *
  * `usage` is deliberately NOT consulted: real output tokens do not move the

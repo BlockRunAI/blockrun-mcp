@@ -122,24 +122,25 @@ const LIVE_CHARGE: Array<[string, number | undefined, string | undefined, number
   // grok lost its 5% margin between 08-07 and 08-13: 0.05 x 8 + 0.001 = $0.401
   // exactly, where the margin would give $0.421001.
   ["xai/grok-imagine-video", undefined, undefined, 0.401],
-  ["bytedance/seedance-1.5-pro", undefined, undefined, 0.354916],
-  ["bytedance/seedance-1.5-pro", 12, undefined, 0.850398],
-  ["bytedance/seedance-1.5-pro", undefined, "480p", 0.177958],
-  // mini rows probed 2026-08-12 (model added that day); each sits exactly the
-  // $0.001 fee gap under the local reserve, same as every other row.
-  ["bytedance/seedance-2.0-mini", undefined, undefined, 0.399554],
-  ["bytedance/seedance-2.0-mini", 15, undefined, 1.196662],
-  ["bytedance/seedance-2.0-mini", undefined, "480p", 0.200277],
-  ["bytedance/seedance-2.0-fast", undefined, undefined, 0.826804],
-  ["bytedance/seedance-2.0", undefined, undefined, 1.13648],
-  ["bytedance/seedance-2.0", 15, undefined, 3.407439],
-  ["bytedance/seedance-2.0", undefined, "1080p", 2.55583],
-  ["bytedance/seedance-2.0", undefined, "4K", 10.220317],
-  ["bytedance/seedance-2.5", undefined, undefined, 1.578875],
-  ["bytedance/seedance-2.5", 30, undefined, 9.468246],
+  // Seedance rows re-probed on Base 2026-12-02, after the gateway removed the
+  // 5% media markup (blockrun 87192b87, PF-11). Their 2026-08-07..12 values
+  // carried it; Arc still charges exactly those (ARC_LIVE_CHARGE below).
+  ["bytedance/seedance-1.5-pro", undefined, undefined, 0.338063],
+  ["bytedance/seedance-1.5-pro", 12, undefined, 0.809951],
+  ["bytedance/seedance-1.5-pro", undefined, "480p", 0.169532],
+  ["bytedance/seedance-2.0-mini", undefined, undefined, 0.380575],
+  ["bytedance/seedance-2.0-mini", 15, undefined, 1.139725],
+  ["bytedance/seedance-2.0-mini", undefined, "480p", 0.190788],
+  ["bytedance/seedance-2.0-fast", undefined, undefined, 0.78748],
+  ["bytedance/seedance-2.0", undefined, undefined, 1.08241],
+  ["bytedance/seedance-2.0", 15, undefined, 3.245228],
+  ["bytedance/seedance-2.0", undefined, "1080p", 2.434171],
+  ["bytedance/seedance-2.0", undefined, "4K", 9.733683],
+  ["bytedance/seedance-2.5", undefined, undefined, 1.503738],
+  ["bytedance/seedance-2.5", 30, undefined, 9.017425],
 ];
 
-test("estimateVideoCost never reserves less than the gateway charged (live 402, 2026-08-07)", () => {
+test("estimateVideoCost never reserves less than the gateway charged (live 402, Base, 2026-12-02)", () => {
   for (const [model, seconds, resolution, charged] of LIVE_CHARGE) {
     const reserved = estimateVideoCost(model, seconds, resolution);
     assert.ok(
@@ -155,19 +156,50 @@ test("estimateVideoCost never reserves less than the gateway charged (live 402, 
   }
 });
 
+// Arc was outside the 2026-11-30 markup removal (the owner named Base and
+// Solana) and still quotes Seedance at token cost x 1.05 + $0.001: these are
+// the pre-removal Base figures, and the unpaid Arc 402s of 2026-12-02 match
+// them to the micro. The reserve takes the rail (utils/media-markup.ts).
+const ARC_LIVE_CHARGE: Array<[string, number | undefined, string | undefined, number]> = [
+  ["bytedance/seedance-1.5-pro", undefined, undefined, 0.354916],
+  ["bytedance/seedance-1.5-pro", 12, undefined, 0.850398],
+  ["bytedance/seedance-1.5-pro", undefined, "480p", 0.177958],
+  ["bytedance/seedance-2.0-mini", undefined, undefined, 0.399554],
+  ["bytedance/seedance-2.0-mini", 15, undefined, 1.196662],
+  ["bytedance/seedance-2.0-mini", undefined, "480p", 0.200277],
+  ["bytedance/seedance-2.0-fast", undefined, undefined, 0.826804],
+  ["bytedance/seedance-2.0", undefined, undefined, 1.13648],
+  ["bytedance/seedance-2.0", 15, undefined, 3.407439],
+  ["bytedance/seedance-2.0", undefined, "1080p", 2.55583],
+  ["bytedance/seedance-2.0", undefined, "4K", 10.220317],
+  ["bytedance/seedance-2.5", undefined, undefined, 1.578875],
+  ["bytedance/seedance-2.5", 30, undefined, 9.468246],
+];
+
+test("on Arc the Seedance reserve keeps the 5% media markup Arc still charges", () => {
+  for (const [model, seconds, resolution, charged] of ARC_LIVE_CHARGE) {
+    const reserved = estimateVideoCost(model, seconds, resolution, {}, "arc");
+    assert.ok(reserved >= charged, `Arc ${model} ${seconds ?? "default"}s ${resolution ?? "720p"}: reserved ${reserved} < charged ${charged}`);
+    assert.ok(reserved - charged <= 0.0011, `Arc ${model} ${seconds ?? "default"}s ${resolution ?? "720p"}: over-reserves by ${reserved - charged}`);
+  }
+  // Grok never carried the markup (since 2026-08-13), on any rail.
+  assert.equal(estimateVideoCost("xai/grok-imagine-video", 8, undefined, {}, "arc"), estimateVideoCost("xai/grok-imagine-video", 8));
+});
+
 test("image input is not discounted — the HANDLER reserves the same either way", async () => {
   // The old table gave Seedance 2.0 image jobs a 0.183/s "image tier" that does
   // not exist upstream (only video-to-video is cheaper), so image calls passed a
-  // gate 40% too low. Live-confirmed 2026-08-07: the gateway quotes $1.13648 for
-  // seedance-2.0 5s with AND without image_url. The bug lived in the handler, so
+  // gate 40% too low. Live-confirmed 2026-08-07: the gateway quoted $1.13648 for
+  // seedance-2.0 5s with AND without image_url ($1.08241 since the 5% markup
+  // came off on 2026-11-30). The bug lived in the handler, so
   // assert there — a unit call to estimateVideoCost cannot see image input at all.
   const { estimate: t2v } = await reservedFor({ prompt: "a cube", model: "bytedance/seedance-2.0", duration_seconds: 5 });
-  assert.equal(t2v, "$1.14");
+  assert.equal(t2v, "$1.08");
   for (const extra of [{ image_url: "https://example.com/a.png" }, { real_face_asset_id: "ta_abc123" }]) {
     const { estimate } = await reservedFor({ prompt: "a cube", model: "bytedance/seedance-2.0", duration_seconds: 5, ...extra });
     assert.equal(estimate, t2v, `image input changed the reserve (${JSON.stringify(extra)})`);
   }
-  assert.equal(estimateVideoCost("bytedance/seedance-2.0", 5), 1.13748);
+  assert.equal(estimateVideoCost("bytedance/seedance-2.0", 5), 1.08341);
 });
 
 test("seedance-2.5 is offered as a model", () => {
@@ -222,7 +254,7 @@ test("4K is refused on every model but seedance-2.0 — and 2.0 keeps it", async
   // The other half, which had no coverage: narrowing the guard to reject 4K
   // everywhere would kill the flagship path and used to leave the suite green.
   const { text, estimate } = await reservedFor({ prompt: "a cube", model: "bytedance/seedance-2.0", resolution: "4K" });
-  assert.equal(estimate, "$10.22", `4K must reserve the 9x factor: ${text}`);
+  assert.equal(estimate, "$9.73", `4K must reserve the 9x factor: ${text}`);
 });
 
 test("off-schema resolutions are refused per model, in BOTH modes — with reachable inputs", async () => {
@@ -329,7 +361,8 @@ test("seedance-2.5 ACCEPTS 30s — the headline capability, asserted positively"
   // 30s clip cannot quietly be reserved at the 5s default either.
   const { text, estimate } = await reservedFor({ prompt: "a cube", model: "bytedance/seedance-2.5", duration_seconds: 30 });
   assert.doesNotMatch(text, /supports 4-30s/, "30s must clear the duration window");
-  assert.equal(estimate, "$9.47", `reserved the 30s price, not the 5s default: ${text}`);
+  // $9.02 on Base since the 5% markup came off (2026-11-30); it was $9.47.
+  assert.equal(estimate, "$9.02", `reserved the 30s price, not the 5s default: ${text}`);
 });
 
 test("video polling allows slow 30s jobs while staying inside payment authorization", () => {
@@ -506,12 +539,14 @@ test("a reference clip on 2.0 is reserved at its 15.2s ceiling, not at the outpu
   // The count-based term this replaced priced the clip as if it were as long as
   // the render, which under-reserved 2-3.2x. Assert the property, not a literal:
   // the surcharge does not move with the output length.
+  // Priced on the account rail: reference media is served nowhere else, and
+  // that rail still carries the 5% media markup (utils/media-markup.ts).
   const m = "bytedance/seedance-2.0";
-  const plain = estimateVideoCost(m, 5, "720p");
-  const withClip = estimateVideoCost(m, 5, "720p", { videos: 1 });
+  const plain = estimateVideoCost(m, 5, "720p", {}, "account");
+  const withClip = estimateVideoCost(m, 5, "720p", { videos: 1 }, "account");
   assert.ok(withClip - plain > 3.4, `one 15.2s clip on 2.0 costs ~$3.44, got ${withClip - plain}`);
   assert.ok(
-    Math.abs((estimateVideoCost(m, 15, "720p", { videos: 1 }) - estimateVideoCost(m, 15, "720p")) - (withClip - plain)) < 1e-6,
+    Math.abs((estimateVideoCost(m, 15, "720p", { videos: 1 }, "account") - estimateVideoCost(m, 15, "720p", {}, "account")) - (withClip - plain)) < 1e-6,
     "the reference surcharge must not scale with the render duration",
   );
 });

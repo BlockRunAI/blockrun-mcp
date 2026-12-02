@@ -252,9 +252,9 @@ Package managers have shown install size for decades. Almost no MCP server shows
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 21 | 15,263 |
+| `full` *(default)* | 21 | 15,276 |
 | `trading` | 9 | 5,871 |
-| `media` | 9 | 7,852 |
+| `media` | 9 | 7,865 |
 | `research` | 6 | 3,073 |
 | `chat` | 4 | 2,421 |
 

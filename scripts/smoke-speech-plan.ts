@@ -12,20 +12,14 @@
  * Kept out of smoke-speech.ts so a test can import it: importing the script
  * itself runs the paid calls.
  */
-import { speechCost } from "../src/tools/speech.js";
-import { withTxFee } from "../src/utils/tx-fee.js";
+import { SOUND_EFFECT_COST, speechCost } from "../src/tools/speech.js";
 
 export const SPEAK_MODEL = "elevenlabs/flash-v2.5";
 export const SPEAK_INPUT = "Hello from BlockRun. Pay per call, no subscription.";
 export const SOUND_EFFECT_INPUT = "soft rain on a tin roof with distant thunder";
 
-/**
- * Mirrors SOUND_EFFECT_COST in src/tools/speech.ts, which is not exported:
- * $0.05 base x 1.05 margin, plus the tx fee, ceiled to the micro — the
- * live-verified 54501 micro. If speech.ts ever exports its constant, import
- * it here instead of restating the formula.
- */
-export const SOUND_EFFECT_USD = withTxFee(0.05 * 1.05);
+/** The Base sound-effect reserve, imported rather than restated (src/tools/speech.ts). */
+export const SOUND_EFFECT_USD = SOUND_EFFECT_COST;
 
 export function smokeSpeechPlan(): { speakUsd: number; soundEffectUsd: number; totalUsd: number } {
   const speakUsd = speechCost(SPEAK_MODEL, SPEAK_INPUT);

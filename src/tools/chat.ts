@@ -278,7 +278,8 @@ export function estimateChatCost(
   // The platform fee multiplies the token amount BEFORE the floor, as the
   // gateway's quoteChatPrice does (PF-3): the table holds list rates and both
   // wallet gateways bill list x CHAT_PLATFORM_FEE_FACTOR. Leaving it out
-  // reserved ~5% under every paid charge (see CHAT_PLATFORM_FEE_PERCENT).
+  // reserved ~5% under every paid charge while the fee was 5% (2026-11-18 to
+  // 11-30); it is 0 since, and the factor is 1 (see CHAT_PLATFORM_FEE_PERCENT).
   //
   // Floor: a tiny prompt still costs the flat transaction fee, and a $0 reserve
   // would make the gate a no-op for it. withTxFee adds the fee on top — the

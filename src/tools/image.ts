@@ -12,6 +12,8 @@ import { launchTopUp } from "../utils/onramp.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
+import { mediaMarkup } from "../utils/media-markup.js";
+import { activeRail } from "../utils/rail.js";
 import { getChain, getImageClient } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -267,16 +269,26 @@ function isLargerThanBase(model: string, size: string): boolean {
 // flip-flopped before, so the gate keeps reserving the higher figure on
 // purpose (utils/tx-fee.ts) and the Base ledger books ledgerFallback() of it —
 // the two are different numbers by design; see the Base branch below.
-const IMAGE_QUOTE_BUFFER = 1.05;
+//
+// 1.0 SINCE 2026-11-30: the gateway dropped the 5% media markup (blockrun
+// 87192b87, PF-11 in specs/2026-11-30-remove-platform-fee.md), so a render now
+// charges catalog + the transaction fee — the reserve keeps the $0.002 fee
+// (the deliberate $0.001 cushion on Base) and nothing else. The buffer stays a
+// named factor so a reinstated markup is one number; with it at 1.0 the float
+// drift note above no longer adds a micro-dollar, and the ceil still matches.
+const IMAGE_QUOTE_BUFFER = 1.0;
 const IMAGE_TX_FEE_USD = 0.002;
 
-export function estimateCost(model: string, size: string): number {
+export function estimateCost(model: string, size: string, rail?: string): number {
   const catalog =
     LARGE_SIZE_COST[model] && isLargerThanBase(model, size)
       ? LARGE_SIZE_COST[model]
       : (GENERATE_MODEL_COST[model] ?? 0.06);
   if (!(catalog > 0)) return 0;
-  return Math.ceil((catalog * IMAGE_QUOTE_BUFFER + IMAGE_TX_FEE_USD) * 1e6) / 1e6;
+  // Arc still adds the 5% media markup (utils/media-markup.ts); there the
+  // product is the pre-2026-11-30 catalog x 1.05, float drift and all.
+  const markup = IMAGE_QUOTE_BUFFER * mediaMarkup(rail);
+  return Math.ceil((catalog * markup + IMAGE_TX_FEE_USD) * 1e6) / 1e6;
 }
 
 /** The model blockrun_image uses when the caller names none (generate and edit alike). */
@@ -294,7 +306,7 @@ export function imagePreflight(args: {
   image?: string | string[];
   mask?: string;
   size: string;
-}): Preflight<{ model: string }> {
+}, rail?: string): Preflight<{ model: string }> {
   const selectedModel = args.model || DEFAULT_IMAGE_MODEL;
   const { image, mask } = args;
   if (args.action === "edit") {
@@ -314,7 +326,7 @@ export function imagePreflight(args: {
       }
     }
   }
-  return { ok: true, usd: estimateCost(selectedModel, args.size), model: selectedModel };
+  return { ok: true, usd: estimateCost(selectedModel, args.size, rail), model: selectedModel };
 }
 
 // The Solana gateway routes render synchronously (generation runs 10-180s,
@@ -479,7 +491,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
       };
       try {
         // The edit-mode refusals and the reserve, shared with blockrun_quote.
-        const pre = imagePreflight({ action, model, image, mask, size });
+        const pre = imagePreflight({ action, model, image, mask, size }, activeRail());
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }

@@ -13,6 +13,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
+import { activeRail } from "../utils/rail.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { CANCELLED_BEFORE_PAYMENT, defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
@@ -22,10 +23,24 @@ import {
   parsePaymentRequired,
   extractPaymentDetails,
 } from "@blockrun/llm";
-// withTxFee: music.ts was never in the tx-fee sweep. Live-verified:
-// audio/generations charges $0.1595 against a $0.1575 reserve — short exactly
-// the gateway's $0.002 flat fee.
-export const MUSIC_COST = withTxFee(0.1575);
+// One track's reserve, per rail.
+//
+// The wallet gateways charge $0.20 a track on Base, Solana and Arc alike
+// (unpaid 402s 2026-12-02: 200000 micro on all three): $0.199 + Base's $0.001
+// fee, the "fixed final price" blockrun 87192b87 kept through the 2026-11-30
+// markup removal (PF-12: pricePerTrack = 0.199 / (1 + MARGIN_PERCENT/100)).
+// This reserved $0.1595 — the account rail's $0.1575 plus the fee — so every
+// wallet track was reserved $0.0405 short; verify:prices did not probe audio
+// until this was found, and now does. The account rail still bills $0.157500
+// (reconciled against its ledger, utils/api-key-call.ts) and keeps that reserve.
+export const MUSIC_WALLET_COST = withTxFee(0.199);
+export const MUSIC_ACCOUNT_COST = withTxFee(0.1575);
+/** What one track reserves on `rail` ("account" or a wallet chain). */
+export function musicCost(rail?: string): number {
+  return rail === "account" ? MUSIC_ACCOUNT_COST : MUSIC_WALLET_COST;
+}
+/** The wallet-rail reserve, the larger of the two (Base / Solana / Arc). */
+export const MUSIC_COST = MUSIC_WALLET_COST;
 // Async slow-path polling. MiniMax music takes 1-3 min: fast tracks complete
 // inline (200), slower ones return 202 + poll_url and we poll like blockrun_video.
 const MUSIC_POLL_INTERVAL_MS = 5_000;
@@ -122,7 +137,7 @@ Solana and on the account rail the job is billed when the gateway ACCEPTS it,
 so a job that later fails or outlives the poll budget is still charged — the
 error text says so and names the job, which stays claimable for ~48h.
 
-Model: minimax/music-2.5+ ($0.1575/track, up to ~4 min)
+Model: minimax/music-2.5+ ($0.20/track on the wallet rails, $0.1575 on the account rail; up to ~4 min)
 
 Returns a permanent BlockRun-hosted URL.`,
       annotations: TOOL_ANNOTATIONS.generative,
@@ -141,6 +156,10 @@ Returns a permanent BlockRun-hosted URL.`,
       },
     },
     jobHandler(jobs, "blockrun_music", MUSIC_MAX_WAIT_SECONDS, async ({ prompt, instrumental, lyrics, model, agent_id }, job) => {
+      // This call's reserve, for the rail it would settle on now — the same
+      // musicCost(activeRail()) blockrun_quote reports. Every check and
+      // fallback below uses this one figure.
+      const trackCost = musicCost(activeRail());
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
       let gate: ReturnType<typeof reserveBudget> | undefined;
@@ -163,8 +182,8 @@ Returns a permanent BlockRun-hosted URL.`,
       // the message must say the charge stands rather than "failed" (D13).
       let bookedUsd: number | null = null;
       const book = (paidUsd: number | null) => {
-        job.booked(recordActualSpend(budget, paidUsd, MUSIC_COST, agent_id));
-        bookedUsd = paidUsd ?? MUSIC_COST;
+        job.booked(recordActualSpend(budget, paidUsd, trackCost, agent_id));
+        bookedUsd = paidUsd ?? trackCost;
       };
       // The rail and gateway this job pays on, fixed when its paid phase
       // starts (below). Unset before that: the catch then reads them live, as
@@ -186,7 +205,7 @@ Returns a permanent BlockRun-hosted URL.`,
           };
         }
 
-        gate = reserveBudget(budget, agent_id, MUSIC_COST);
+        gate = reserveBudget(budget, agent_id, trackCost);
         if (!gate.allowed) {
           return {
             content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }],
@@ -196,7 +215,7 @@ Returns a permanent BlockRun-hosted URL.`,
         // Human-in-the-loop (BLOCKRUN_CONFIRM_SPEND=on): ask before signing. A
         // decline returns here — nothing is sent, and the finally releases the
         // reservation. No-ops when off, sub-threshold, or unsupported by the client.
-        const confirm = await confirmSpend(server, { usd: MUSIC_COST, label: `music · ${model}` });
+        const confirm = await confirmSpend(server, { usd: trackCost, label: `music · ${model}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
         // The paid phase starts here: the job is registered (utils/jobs.ts), so
         // a call whose wait window the dialog already used up still gets a handle.
@@ -209,7 +228,7 @@ Returns a permanent BlockRun-hosted URL.`,
         pin = pinned;
         // A client that cancelled during validation or the dialog gets no paid
         // phase at all: nothing registered, signed or sent (finally releases).
-        if (!job.begin({ model, rail: pinned.rail, estimateUsd: MUSIC_COST })) return CANCELLED_BEFORE_PAYMENT;
+        if (!job.begin({ model, rail: pinned.rail, estimateUsd: trackCost })) return CANCELLED_BEFORE_PAYMENT;
 
         const body: Record<string, unknown> = { model, prompt, instrumental };
         if (lyrics?.trim()) body.lyrics = lyrics.trim();
@@ -233,7 +252,7 @@ Returns a permanent BlockRun-hosted URL.`,
           const t = (data as { data?: Array<{ url: string; duration_seconds?: number; lyrics?: string }> }).data?.[0];
           if (!t?.url) throw new Error("Completed response missing track URL");
           // Estimated only when the rail gave us nothing to settle against.
-          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? MUSIC_COST, txHash, paidUsd === null);
+          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? trackCost, txHash, paidUsd === null);
         }
 
         // ---- Rail 2: Solana wallet. Same reusable helper blockrun_video uses. ----
@@ -252,7 +271,7 @@ Returns a permanent BlockRun-hosted URL.`,
             what: "Music generation",
             tool: "blockrun_music",
             // The signer's own ceiling, under the quote check below.
-            maxAmount: quoteCeilingAtomic(MUSIC_COST),
+            maxAmount: quoteCeilingAtomic(trackCost),
             // The helper offers this hook and music passed nothing, so the
             // guard fired against no one and the SPL transfer was signed for
             // whatever the quote said (audit round 2).
@@ -260,12 +279,12 @@ Returns a permanent BlockRun-hosted URL.`,
               // Captured for the give-up path: on Solana the quote is only ever
               // seen inside the helper.
               quotedUsd = solQuotedUsd;
-              assertQuoteNearEstimate(solQuotedUsd, MUSIC_COST, {
+              assertQuoteNearEstimate(solQuotedUsd, trackCost, {
                 what: `${model} music`,
                 quotedFor: quoteDetails?.resource?.description,
                 hint: `Retry on Base (blockrun_wallet action:"chain" chain:"base"), or report the quote.`,
               });
-              if (solQuotedUsd !== null && solQuotedUsd > MUSIC_COST) {
+              if (solQuotedUsd !== null && solQuotedUsd > trackCost) {
                 gate?.release();
                 gate = reserveBudget(budget, agent_id, solQuotedUsd);
                 if (!gate.allowed) throw new Error(`${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget. No charge was made.`);
@@ -290,7 +309,7 @@ Returns a permanent BlockRun-hosted URL.`,
           book(paidUsd);
           const t = (data as { data?: Array<{ url: string; duration_seconds?: number; lyrics?: string }> }).data?.[0];
           if (!t?.url) throw new Error("Completed Solana response missing track URL");
-          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? MUSIC_COST, txHash, false);
+          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? trackCost, txHash, false);
         }
 
         // ---- Rail 3: Base wallet. The original EIP-3009 402 flow. ----
@@ -328,13 +347,13 @@ Returns a permanent BlockRun-hosted URL.`,
         // here unguarded — so a gateway that quotes a different product, the
         // way sol.blockrun.ai quoted azure/sora-2 as Seedance at 2.7x, was
         // signed unseen. Refusing costs nothing: nothing is signed yet.
-        assertQuoteNearEstimate(quotedUsd, MUSIC_COST, {
+        assertQuoteNearEstimate(quotedUsd, trackCost, {
           what: `${model} music`,
           quotedFor: details.resource?.description,
           hint: `Retry on Solana (blockrun_wallet action:"chain" chain:"solana"), or report the quote.`,
         });
         // And the cap, against the REAL price rather than the estimate.
-        if (quotedUsd !== null && quotedUsd > MUSIC_COST) {
+        if (quotedUsd !== null && quotedUsd > trackCost) {
           gate?.release();
           gate = reserveBudget(budget, agent_id, quotedUsd);
           if (!gate.allowed) throw new Error(`${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget. No charge was made.`);
@@ -362,7 +381,7 @@ Returns a permanent BlockRun-hosted URL.`,
             asset: details.asset,
             extra: details.extra,
             // Second guard: the signer itself refuses past the tolerance.
-            maxAmount: quoteCeilingAtomic(MUSIC_COST),
+            maxAmount: quoteCeilingAtomic(trackCost),
           }
         );
 
@@ -519,7 +538,7 @@ Returns a permanent BlockRun-hosted URL.`,
         // Real settled price from the 402 quote; fall back to the flat estimate
         // if it didn't parse. Surfaced in the footer so the user always sees the
         // charge without relying on the plugin's announce-cost skill.
-        const billedUsd = quotedUsd ?? MUSIC_COST;
+        const billedUsd = quotedUsd ?? trackCost;
         // Backstop only — every reachable path here has already booked at the
         // moment settlement was observed.
         if (!spendBooked) book(quotedUsd);
@@ -545,7 +564,7 @@ Returns a permanent BlockRun-hosted URL.`,
         //    the failure came after. The ledger must carry it, and the one
         //    thing the caller must not do is "try again".
         if (err instanceof BilledJobError) {
-          job.booked(recordActualSpend(budget, err.paidUsd, MUSIC_COST, agent_id));
+          job.booked(recordActualSpend(budget, err.paidUsd, trackCost, agent_id));
           const account = accountRail();
           const billedTo = account ? "the BlockRun account" : "the Solana wallet";
           const what = err.billing === "billed"
@@ -571,7 +590,7 @@ Returns a permanent BlockRun-hosted URL.`,
         //    observed: an inline submit can settle (200) and the gateway
         //    settles a completed poll whether or not we are still connected.
         //    Booked and said out loud; the tracker decides, not the chain.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: MUSIC_COST, what: "Music generation", note: reclaim.trim() || undefined, account: pin ? pin.rail === "account" : undefined });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: trackCost, what: "Music generation", note: reclaim.trim() || undefined, account: pin ? pin.rail === "account" : undefined });
         if (giveUp) {
           job.booked(giveUp.bookedUsd);
           return { content: [{ type: "text", text: giveUp.text }], isError: true };
