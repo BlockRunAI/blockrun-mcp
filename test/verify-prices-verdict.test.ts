@@ -68,7 +68,7 @@ test("a confirmed under-reserve is exit 1 even when the run was also partly unre
 test("a Solana-side under-reserve names the chain", () => {
   const v = verdict({ ...clean, solShort: 2 });
   assert.equal(v.code, 1);
-  assert.match(v.lines.join("\n"), /\(on Solana\)/);
+  assert.match(v.lines.join("\n"), /\(on Solana or Arc\)/);
 });
 
 test("a catalogue gap is exit 1 and counts its models", () => {

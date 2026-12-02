@@ -40,11 +40,23 @@ function counted(client: RawClient): number | undefined {
   }
 }
 
-/** Run the SDK call; a throw after the counter moved is re-thrown as RawCallSettledError. */
-async function countedCall<T>(client: RawClient, run: () => Promise<T>): Promise<T> {
+/**
+ * Run the SDK call; a throw after the counter moved is re-thrown as
+ * RawCallSettledError. On success, `paidUsd` is what the counter moved by —
+ * the amount the SDK SIGNED for this call (both wallet clients add the 402's
+ * amount on the paid 2xx, and nothing for a settlement the gateway names as
+ * skipped) — or null when it did not move or could not be read.
+ */
+async function countedCall<T>(client: RawClient, run: () => Promise<T>): Promise<{ data: T; paidUsd: number | null }> {
   const before = counted(client);
   try {
-    return await run();
+    const data = await run();
+    const after = counted(client);
+    // Zero is NOT booked as a settled zero here: a route that answered 200
+    // without a 402 and a settlement the gateway skipped both read as 0, and
+    // the caller's ledgerFallback has always been the figure for them.
+    const moved = before !== undefined && after !== undefined ? after - before : 0;
+    return { data, paidUsd: Number.isFinite(moved) && moved > 0 ? moved : null };
   } catch (err) {
     const after = counted(client);
     if (before !== undefined && after !== undefined && after - before > 0) {
@@ -57,13 +69,17 @@ async function countedCall<T>(client: RawClient, run: () => Promise<T>): Promise
 export interface RawCallResult {
   data: unknown;
   /**
-   * Actual settled cost, or null when unknown.
+   * Actual cost, or null when unknown.
    *
-   * Null on every wallet call — the SDK does not surface the 402's settled
-   * amount through these two methods — and on account calls the gateway did not
-   * price at response time. Callers hand it to recordActualSpend, which falls
-   * back to the pre-call estimate for null, so a missing figure degrades to
-   * today's behaviour rather than to a booked zero.
+   * On the wallet rails: the amount the SDK signed for this call, read off the
+   * fresh client's own spend counter (see countedCall). That is the figure the
+   * x402 `exact` scheme settles, and since @blockrun/llm 4.6 it is bounded by
+   * the client's `maxCostPerCall` (utils/budget.ts). Null when the counter did
+   * not move or the client has none. On the account rail: the gateway's
+   * `x-blockrun-cost-usd`, or null when it did not price the call at response
+   * time. Callers hand it to recordActualSpend, which falls back to the
+   * pre-call estimate for null, so a missing figure degrades to the estimate
+   * rather than to a booked zero.
    */
   paidUsd: number | null;
 }
@@ -78,7 +94,7 @@ export async function rawGet(
     const { data, paidUsd } = await apiKeyGet(endpoint, params);
     return { data, paidUsd };
   }
-  return { data: await countedCall(client, () => client.getWithPaymentRaw(endpoint, params)), paidUsd: null };
+  return countedCall(client, () => client.getWithPaymentRaw(endpoint, params));
 }
 
 /** POST a rooted endpoint on whichever rail is active. */
@@ -91,7 +107,7 @@ export async function rawPost(
     const { data, paidUsd } = await apiKeyPost(endpoint, (body ?? {}) as Record<string, unknown>);
     return { data, paidUsd };
   }
-  return { data: await countedCall(client, () => client.requestWithPaymentRaw(endpoint, body)), paidUsd: null };
+  return countedCall(client, () => client.requestWithPaymentRaw(endpoint, body));
 }
 
 /**
@@ -100,8 +116,10 @@ export async function rawPost(
  * The gate and the ledger are deliberately different numbers — tx-fee.ts says
  * so at length — and until now exactly one file honoured it. Every path tool
  * passed its RESERVE (base + TRANSACTION_FEE_USD, 0.002, rounded against us on
- * purpose) as recordActualSpend's fallback, and on the wallet rail there is
+ * purpose) as recordActualSpend's fallback, and on the wallet rail there was
  * never a settled figure to override it, so the ledger booked the reserve.
+ * (A successful wallet call now books the amount the SDK signed — see
+ * countedCall — and this is the fallback for when the counter is silent.)
  *
  * Measured with unauthenticated 402 probes on 2026-09-09, no payment header:
  *

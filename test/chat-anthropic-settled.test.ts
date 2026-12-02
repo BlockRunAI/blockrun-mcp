@@ -305,3 +305,36 @@ test("partial text streamed before a post-acceptance failure rides along on the 
   assert.match(res.content[0].text, /The first half of the ans/);
   assert.equal((res.structuredContent as { partial_response?: string } | undefined)?.partial_response, "The first half of the ans");
 });
+
+// @blockrun/llm 4.6.1, with its REAL classes: AnthropicClient pays inside the
+// fetch it hands the official SDK, so each of these arrives as the cause of an
+// APIConnectionError ("Connection error."). Classified by type through the
+// wrapper (utils/sdk-errors.ts), not by the "Payment was rejected" sentence
+// above — which 4.x no longer writes.
+test("4.6.1, through the wrapper: a refused fee (PaymentError), a spend-limit refusal and a paid redirect", async () => {
+  const { PaymentError, SpendLimitError, RedirectRefusedError } = await import("@blockrun/llm");
+
+  let budget = newBudget();
+  let res = await handleAnthropicNative({ client: fakeClient({ connect: false, result: sdkError(undefined, "Connection error.", new PaymentError("Payment rejected by gateway: insufficient_funds")) }) as never, ...baseArgs, budget });
+  assert.equal(res.isError, true);
+  assert.equal(budget.spent, 0, "a refused payment did not settle");
+  assert.doesNotMatch(res.content[0].text, /charge stands|may have settled/i);
+
+  budget = newBudget();
+  const limit = new SpendLimitError("Refused a $0.500000 payment: it exceeds the per-call limit of $0.075000 (maxCostPerCall). Nothing was signed or sent, and nothing was charged.", { quotedUsd: 0.5, limitUsd: 0.075 });
+  res = await handleAnthropicNative({ client: fakeClient({ connect: false, result: sdkError(undefined, "Connection error.", limit) }) as never, ...baseArgs, budget });
+  assert.equal(res.isError, true);
+  assert.equal(budget.spent, 0, "refused before signing: nothing to book");
+  assert.match(res.content[0].text, /\$0\.500000/);
+  assert.match(res.content[0].text, /nothing was charged/);
+  assert.doesNotMatch(res.content[0].text, /needs funding|Send USDC|MAY have/);
+
+  budget = newBudget();
+  const redirect = new RedirectRefusedError("Refused a 307 redirect from https://blockrun.ai/api/v1/messages: it points to https://evil.example, not the request's origin https://blockrun.ai. The payment was not sent to evil.example.",
+    { reason: "cross_origin", statusCode: 307, from: "https://blockrun.ai/api/v1/messages", location: "https://evil.example/x", paid: true });
+  res = await handleAnthropicNative({ client: fakeClient({ connect: false, result: sdkError(undefined, "Connection error.", redirect) }) as never, ...baseArgs, budget });
+  assert.equal(res.isError, true);
+  assert.ok(budget.spent > 0, "the payment reached the gateway: booked as a precaution");
+  assert.match(res.content[0].text, /MAY have/);
+  assert.match(res.content[0].text, /Retrying will incur a second charge/);
+});

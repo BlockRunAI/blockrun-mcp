@@ -2,6 +2,119 @@
 
 ## Unreleased
 
+### Fixed — the SDK can no longer sign more than a call is allowed to spend
+
+Reported in an outside threat model (source review).
+
+On every path where `@blockrun/llm` reads the 402 and signs it, it signed
+whatever amount the 402 asked for, while this server's budget booked its own
+estimate. A quote 10x the estimate was paid, and the cap was charged 1x. This
+affected `blockrun_search`, `blockrun_exa`, `blockrun_markets`, `blockrun_rpc`,
+`blockrun_defi`, `blockrun_phone`, `blockrun_modal`, the on-chain stock price,
+Base images, `blockrun_chat` (compat and native `claude-*`, Base and Solana)
+and the Polymarket fund fee. The manual-402 tools (video, music, speech,
+realface, Solana image) already checked the quote before signing.
+
+- **Every paying SDK client now carries `maxCostPerCall`** and is built per
+  call, so the limit belongs to that call. A 402 over the limit is refused
+  before anything is signed, and the tool says what was quoted, what was
+  allowed, and that nothing was charged.
+- **The limit is the tighter of two numbers.** The first is the call's
+  estimate plus the quote tolerance the manual-402 tools already apply: 1.5x
+  the estimate, or the estimate plus $0.02, whichever is larger. Both kinds of
+  path now refuse the same quotes, with or without a budget. The second is the
+  estimate plus whatever `BLOCKRUN_BUDGET_LIMIT`, the session cap and the
+  agent's delegated cap still have free. That headroom is held while the call
+  runs, so two concurrent calls cannot both be allowed to spend the same
+  remaining budget.
+- **The path tools book what the SDK signed.** A successful wallet call on
+  search, exa, markets, rpc, defi, phone, modal and the on-chain price now
+  books the amount the SDK signed, read from the per-call client's spend
+  counter. They used to book a reconstruction of the reserve. Chat already
+  booked the signed amount. Base images, the native Anthropic path and the
+  Polymarket fee still book the estimate, because the SDK does not report
+  what they signed. That estimate can now be at most the limit away from the
+  real charge.
+- The shared client that lists models never pays. It carries the smallest
+  limit the SDK accepts, one USDC micro-unit.
+- **Images are reserved at what the gateway quotes for them.** Both chat
+  routes quote each image at a fixed 1,000 tokens (x1.2), whatever its size.
+  This server sized an image URL at its JSON (about 40 tokens) and a base64
+  image at its full length. With the reserve now also the signing limit,
+  `claude-opus-5` with four image URLs, or `claude-sonnet-5` with ten, was
+  refused unsigned, and two 300 KB base64 images reserved $1.65 for a call
+  quoted at about $0.05. The reserve now counts each image, URL or base64,
+  at the gateway's count, plus the gateway's per-message overhead. The
+  native-path ledger counts images the same way.
+- **The refusal says what to do.** A `SpendLimitError` reply now gives the
+  quote, this call's spending limit, what the limit is made of, and how to
+  raise the budget if that is what limited it. It no longer suggests trying
+  another model.
+- **The account rail holds no headroom.** With an API key nothing is signed,
+  so the budget headroom is not held for the call and concurrent calls can
+  still reserve it.
+- **Search on Arc is reserved per source.** arc.blockrun.ai still charges
+  $0.025 (plus 5%) per requested source, $0.2635 for the default 10, where
+  Base and Solana charge a flat $0.08. The flat reserve was 3x short there,
+  so every Arc search was refused unsigned. Arc now reserves the per-source
+  price. `npm run verify:prices` now probes Arc as a third gateway, and
+  probes vision calls on both chat routes.
+
+### Changed — `@blockrun/llm` 3.26.5 → 4.6.1
+
+Pinned to exactly 4.6.1. What changed under this server, and how each case
+is handled now:
+
+- **Refused payments say why.** A post-payment 402 used to be "Payment was
+  rejected. Check your wallet balance." for every cause. It is now
+  `PaymentError("Payment rejected by gateway: <reason>")`. An authorization
+  the gateway has already seen is `PaymentReplayError` (`code:
+  "PAYMENT_REPLAY"`). The three places that matched the old sentence now read
+  the error's type and code instead, through one classifier
+  (`src/utils/sdk-errors.ts`). That covers chat's settlement verdict, the
+  exa/defi Base replay hedge and the Polymarket fund rejection check.
+- **A replay is "may have been charged", not "fund your wallet".** The SDK
+  re-sends a paid request once after a 502 or 503. A replay refusal means the
+  first send reached the gateway and may have settled. Chat books it and does
+  not fall back to the next model. The routing loop used to sign a new payment
+  for the next model here. The path tools and Base image book it as a
+  precaution. Polymarket `fund` treats it as an unknown outcome and keeps the
+  double-send guard, where a 402 used to clear it as "nothing moved". On Base
+  and Arc, exa and defi still explain the routes' 502-without-nonce-release
+  case.
+- **A refused payment is in doubt only when it may have been broadcast.**
+  `SolanaLLMClient` tags every 402 to the paid request "paid-or-in-doubt",
+  which means "not safe to sign again". That includes the gateway's
+  verify-phase refusal (`code: "PAYMENT_INVALID"`, "Payment verification
+  failed"), which is an unfunded wallet's answer: the transfer was only
+  simulated, never broadcast. A tagged refusal is treated as in doubt only
+  when its body is not from the verify phase, for example a
+  `SETTLEMENT_FAILED`, an unreadable body or an unknown phase. In that case
+  it is booked as a precaution, the reply says it may have been charged, and
+  chat does not fall back to another paid model. An unfunded wallet books
+  nothing, gets the funding guidance, and the routing loop may try the next
+  model.
+- **`SpendLimitError`** (the limit above) means nothing was signed. It books
+  nothing and gives no funding advice, and the chat routing loop may try the
+  next model under the same limit. Base image used to answer any
+  `PaymentError` with "your wallet is out of funds" and open a card top-up. It
+  now checks the type first.
+- **Paid requests follow redirects only on the gateway's own origin**
+  (`RedirectRefusedError`). This extends the MCP's own redirect rule to the
+  SDK's paths. A redirect refused on the unpaid quote request means nothing
+  was signed. A redirect refused on the paid request means the payment reached
+  the gateway. That case is treated as in doubt: it is booked as a precaution,
+  the text says not to retry, and chat does not try another paid model. This
+  holds through the Anthropic SDK's connection-error wrapper on the native
+  `claude-*` path. For `fund` it is always an unknown outcome, because the
+  request body carries the deposit authorization.
+- **Also in 4.x, no change needed here:** a 3600s ceiling on authorization
+  lifetime ("Nothing was signed or sent" now counts as uncharged, so no
+  funding advice for it), Solana poll payments capped and spaced, and
+  `poll_url` held to the API origin. This server's Solana and media polls
+  already go through its own helpers. The ImageClient poll's 402 is now a
+  `PaymentError`, and it is handled like the submit's.
+
 ### Fixed — payment terms, redirects and poll signatures on the money path
 
 Reported in an outside threat model (source review).
@@ -29,9 +142,9 @@ Reported in an outside threat model (source review).
   GET is refused. The Base and Solana poll loops surface the refusal instead
   of retrying it. This covers the requests the MCP makes itself: music, video,
   speech and realface submits and polls, the onramp link, and the Solana
-  helper. It does **not** yet cover the paths where `@blockrun/llm` sends the
-  payment: paid chat, Base image, the native Anthropic client and the
-  Polymarket fee. Those get the same rule with the `@blockrun/llm` upgrade.
+  helper. The paths where `@blockrun/llm` sends the payment (paid chat, Base
+  image, the native Anthropic client, the path tools and the Polymarket fee)
+  get the same rule from `@blockrun/llm` 4.6.1 — see the next section.
 - **Solana polls sign far fewer payments, and never abandon a paid job.** The
   proactive re-sign every 20s (about 45 signatures per job) is gone. Pending
   jobs poll with the free ownership proof. When the gateway refuses the proof,

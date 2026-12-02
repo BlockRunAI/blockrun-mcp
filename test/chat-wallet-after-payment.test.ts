@@ -133,7 +133,7 @@ mock.module("../src/utils/free-chat.js", {
   namedExports: { buildUnpaidChatClient: () => (chain === "solana" ? makeSolanaFake() : makeBaseFake()) },
 });
 
-const { registerChatTool, estimateChatCost } = await import("../src/tools/chat.js");
+const { registerChatTool, estimateChatCost, promptQuoteChars } = await import("../src/tools/chat.js");
 
 type Result = { content: Array<{ type: string; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean };
 function makeHarness() {
@@ -161,7 +161,7 @@ for (const c of ["solana", "base"] as const) {
 
     assert.equal(res.isError, true);
     assert.deepEqual(attempts, ["deepseek/deepseek-v4-pro"], "a payment that may have settled must not be followed by a second signed payment");
-    const reserve = estimateChatCost(1024, "cheap", undefined, undefined, 2);
+    const reserve = estimateChatCost(1024, "cheap", undefined, undefined, promptQuoteChars("hi"));
     assert.ok(near(budget.spent, reserve), `the reserve (${reserve}) is booked as the precaution; got ${budget.spent}`);
     assert.match(res.content[0].text, /may have settled|cannot tell whether/i, res.content[0].text);
     assert.match(res.content[0].text, /second charge/i, res.content[0].text);
@@ -177,7 +177,7 @@ for (const c of ["solana", "base"] as const) {
     const res = await call({ message: "hi", model: "openai/gpt-5.6-terra", max_tokens: 1024, temperature: 1 });
 
     assert.equal(res.isError, true);
-    const reserve = estimateChatCost(1024, undefined, "openai/gpt-5.6-terra", undefined, 2);
+    const reserve = estimateChatCost(1024, undefined, "openai/gpt-5.6-terra", undefined, promptQuoteChars("hi"));
     assert.ok(near(budget.spent, reserve), `booked ${budget.spent}, reserve ${reserve}`);
     assert.match(res.content[0].text, /may have settled|cannot tell whether/i, res.content[0].text);
     assert.doesNotMatch(res.content[0].text, /charge stands/, "no charge is certain here");

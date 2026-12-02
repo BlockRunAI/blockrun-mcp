@@ -66,3 +66,21 @@ test("exa contents pricing survives a query string, fragment, prefix and case", 
 test("a non-contents exa path still prices flat", () => {
   assert.equal(estimateExaCost("search?q=1", {}), estimateExaCost("search", {}));
 });
+
+// arc.blockrun.ai never took the flat price: unpaid 402s on 2026-12-02 quoted
+// 263500 micro-USDC at max_results 10 and 526000 at 20 — $0.025 x 1.05 per
+// source + its $0.001 fee. The reserve on Arc has to cover that, or (since the
+// reserve also bounds what the SDK signs) every Arc search is refused.
+test("estimateSearchCost on Arc covers the per-source charge Arc still quotes", () => {
+  const ARC_CHARGED = (n: number) => (Math.ceil((26_250 * n) / 100) * 100 + 1000) / 1e6;
+  for (const n of [1, 5, 10, 20, 50]) {
+    const reserved = estimateSearchCost({ query: "x", max_results: n }, "arc");
+    assert.ok(reserved >= ARC_CHARGED(n) - 1e-9, `arc max_results=${n}: reserved $${reserved} < charged $${ARC_CHARGED(n)}`);
+    assert.ok(reserved - ARC_CHARGED(n) <= 0.001 + 1e-9, `arc max_results=${n}: over by more than the fee gap`);
+  }
+  assert.equal(estimateSearchCost({ query: "x" }, "arc"), estimateSearchCost({ query: "x", max_results: 10 }, "arc"), "default 10 sources");
+  assert.equal(estimateSearchCost({ query: "x", max_results: 999 }, "arc"), estimateSearchCost({ query: "x", max_results: 50 }, "arc"), "capped at 50");
+  for (const rail of [undefined, "base", "solana", "account"]) {
+    assert.equal(estimateSearchCost({ query: "x", max_results: 50 }, rail), estimateSearchCost(undefined), `${rail}: flat`);
+  }
+});

@@ -285,7 +285,9 @@ test("every shared-client path tool builds a fresh client per call, never the si
   for (const f of ["search", "exa", "markets", "rpc", "defi", "phone"]) {
     const src = readFileSync(new URL(`../src/tools/${f}.ts`, import.meta.url), "utf8");
     assert.doesNotMatch(src, /\bgetClient\(\)/, `${f}.ts must not read the shared client — its spend counter is shared too`);
-    assert.match(src, /\bbuildClient\(\)/, `${f}.ts builds a per-call client`);
+    // Per call AND with this call's signing ceiling (utils/budget.ts): the SDK
+    // fixes maxCostPerCall at construction, so a shared client could not carry it.
+    assert.match(src, /\bbuildClient\(signingCeiling\(gate\)\)/, `${f}.ts builds a per-call client with the call's ceiling`);
   }
 });
 

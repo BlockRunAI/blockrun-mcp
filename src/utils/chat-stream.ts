@@ -28,6 +28,7 @@
 import type { ApiClient } from "./wallet.js";
 import { parseCostHeader } from "./api-key-call.js";
 import { ORIGIN_DID_NOT_ANSWER } from "./uncharged.js";
+import { classifySdkPaymentError } from "./sdk-errors.js";
 
 /** Chat message shape the gateway accepts (content may be multimodal parts). */
 export interface StreamChatMessage {
@@ -557,6 +558,36 @@ export function settlementOnThrow(
   const name = (error as { name?: unknown } | undefined)?.name;
   const msg = messageOf(error);
   const lower = msg.toLowerCase();
+
+  // @blockrun/llm's typed payment errors, by TYPE (utils/sdk-errors.ts), on
+  // the error or anywhere in its cause chain — the native claude-* path gets
+  // them wrapped in the Anthropic SDK's APIConnectionError. Ahead of every
+  // text rule below, because each of these subclasses PaymentError and two of
+  // them are not "nothing was charged":
+  //   - SpendLimitError: maxCostPerCall refused the quote before signing.
+  //     Nothing was sent; the routing loop may try the next model, which is
+  //     bound by the same ceiling.
+  //   - PaymentReplayError: the gateway had already seen this authorization —
+  //     the SDK re-sends a paid request once after a 502/503 — so the first
+  //     send may have settled. "unknown": book it, never fall back.
+  //   - RedirectRefusedError on a request that carried the payment: it reached
+  //     the gateway, which answered with a redirect the SDK would not follow.
+  //     In doubt, the same as a replay. On the unpaid probe it is "none".
+  //   - any other PaymentError: the gateway refused the payment (its reason is
+  //     in the message since 4.1, "Payment rejected by gateway: …"). "none",
+  //     as before — UNLESS the SDK tagged it "paid-or-in-doubt" AND the body
+  //     does not place it in the gateway's verify phase (sdk-errors.ts,
+  //     isVerifyPhaseRefusal): a settlement-phase or unplaceable refusal may
+  //     have broadcast, and is treated like a replay. An unfunded wallet's
+  //     PAYMENT_INVALID is tagged too, but charged nothing: "none", and the
+  //     routing loop may go on. The old sentence is still matched below for
+  //     this repo's own Solana helper, which writes it.
+  const sdk = classifySdkPaymentError(error);
+  if (sdk) {
+    if (sdk.kind === "replay") return "unknown";
+    if (sdk.kind === "redirect_refused" || sdk.kind === "rejected") return sdk.inDoubt ? "unknown" : "none";
+    return "none";
+  }
 
   // The wallet could not or would not pay: the SDK's PaymentError, or the same
   // sentence surfaced through the Anthropic SDK's connection-error wrapper.

@@ -25,6 +25,12 @@
 //   the origin did not answer (502/504/52x) — AND the message carries no
 //   uncharged marker.
 //
+// Two typed exceptions, both from @blockrun/llm 4.x (utils/sdk-errors.ts): a
+// replayed authorization and a refused redirect on the paid request carry a
+// status, but are booked all the same — see sdkInDoubt below. A
+// SpendLimitError (maxCostPerCall refused the quote before signing) books
+// nothing and says so.
+//
 // A gateway-authored 5xx with a body (500, 503) after payment is NOT booked;
 // formatError still hedges it ("the charge MAY have gone through"), because
 // the text can afford to be uncertain where the ledger cannot afford to be
@@ -37,6 +43,7 @@ import { isApiKeyMode } from "./auth.js";
 import { ledgerFallback, RawCallSettledError } from "./raw-call.js";
 import { basePaymentReplayHedge, extractErrorMessage, formatError } from "./errors.js";
 import { isExplicitlyUncharged, ORIGIN_DID_NOT_ANSWER } from "./uncharged.js";
+import { isSdkPaymentInDoubt, sdkPaymentErrorText } from "./sdk-errors.js";
 
 
 function statusOf(err: unknown): number | undefined {
@@ -103,7 +110,15 @@ The payment settled before this failure, so the charge stands — $${booked.toFi
   // "unknown" is the necessary condition (the payment went out, no verdict came
   // back); the status test is the sufficient one — see the header comment.
   const originSilent = status === undefined || ORIGIN_DID_NOT_ANSWER.has(status);
-  const mayHaveSettled = verdict === "unknown" && originSilent && !isExplicitlyUncharged(message);
+  // A replayed authorization (PaymentReplayError, 402) or a refused redirect
+  // on the PAID request (RedirectRefusedError, 3xx) carries a status, but the
+  // status is not the verdict on the payment: a replay means the SDK's raw
+  // path re-sent the payment after a 502/503 — the first answer was one the
+  // rule above already books — and a paid redirect means the payment reached
+  // the origin, which answered with something other than a result. Both are
+  // in doubt (utils/sdk-errors.ts), and booked like any other maybe.
+  const sdkInDoubt = isSdkPaymentInDoubt(err);
+  const mayHaveSettled = verdict === "unknown" && (originSilent || sdkInDoubt) && !isExplicitlyUncharged(message);
 
   let bookedUsd = 0;
   if (mayHaveSettled) {
@@ -115,11 +130,15 @@ The payment settled before this failure, so the charge stands — $${booked.toFi
     recordActualSpend(opts.budget, null, bookedUsd, opts.agentId);
   }
 
-  const bespoke = opts.describe?.(message) ?? null;
+  // The SDK's typed payment errors get the tool's own sentence first: a
+  // SpendLimitError says what was quoted and that nothing was charged, and a
+  // replay / paid redirect says MAY and "do not retry" — none of them is the
+  // "fund your wallet" formatError would read into the word "payment".
+  const bespoke = sdkPaymentErrorText(err) ?? opts.describe?.(message) ?? null;
   let text = bespoke ?? formatError(message, { afterPayment: verdict === "unknown" });
   if (mayHaveSettled) {
     text += ` $${bookedUsd.toFixed(4)} has been booked against your budget as a precaution.`;
   }
-  if (opts.replayUpstream) text += basePaymentReplayHedge(message, opts.replayUpstream);
+  if (opts.replayUpstream) text += basePaymentReplayHedge(err, opts.replayUpstream);
   return { content: [{ type: "text", text }], isError: true };
 }

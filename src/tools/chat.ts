@@ -14,7 +14,7 @@ import {
   type StreamChatMessage,
 } from "../utils/chat-stream.js";
 import { handleAnthropicNative, isAnthropicModel } from "./chat-anthropic.js";
-import { extractErrorMessage, formatError } from "../utils/errors.js";
+import { extractErrorMessage, formatError, formatThrown } from "../utils/errors.js";
 import {
   MODEL_TIERS,
   FREE_MODEL_TIMEOUT_MS,
@@ -26,6 +26,8 @@ import {
   canonicalChatModel,
   GATEWAY_CHARS_PER_TOKEN,
   GATEWAY_CHARS_PER_TOKEN_OBSERVED,
+  IMAGE_QUOTE_RESERVE_CHARS,
+  MESSAGE_OVERHEAD_RESERVE_CHARS,
   chatRateAt,
   chatQuoteRateAt,
   tierWorstPriceAt,
@@ -34,6 +36,7 @@ import {
   type RoutingMode,
 } from "../utils/constants.js";
 import { reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import type { ApiClient } from "../utils/wallet.js";
@@ -57,6 +60,64 @@ export function promptCharSize(
     chars += (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")).length;
   }
   return chars;
+}
+
+/**
+ * The prompt as the GATEWAY quotes it, in the reserve's units (characters at
+ * GATEWAY_CHARS_PER_TOKEN): what estimateChatCost sizes the input term with.
+ *
+ * Not promptCharSize, which counts the characters actually sent (the free
+ * path's truncation limit is about those). The quote differs in two ways that
+ * matter for money (see IMAGE_QUOTE_RESERVE_CHARS in utils/constants.ts):
+ *
+ *   - every image — a URL or a base64 data URI alike — is quoted at a fixed
+ *     1,200 tokens, so it is counted at IMAGE_QUOTE_RESERVE_CHARS, never at
+ *     its JSON (~80 chars for a URL: 30x short) or its bytes (300 KB of
+ *     base64: ~125x over, and into a long-context price step);
+ *   - every message carries the gateway's buffered 10-token overhead plus the
+ *     `role: ` prefix and joining newline its estimator counts.
+ *
+ * The messages are the ones the gateway will see on either route: the system
+ * prompt, the history (role:"system" entries included — the native path folds
+ * them into `system`, which costs the same text), and the final user turn.
+ */
+export function promptQuoteChars(
+  message: string,
+  system?: string,
+  messages?: Array<{ role?: string; content: unknown }>,
+): number {
+  const turns: Array<{ role: string; content: unknown }> = [
+    ...(system ? [{ role: "system", content: system }] : []),
+    ...(messages ?? []).map((m) => ({ role: m.role ?? "user", content: m.content })),
+    { role: "user", content: message },
+  ];
+  let chars = 0;
+  for (const t of turns) {
+    // `${role}: ${content}`, joined with "\n", plus the per-message overhead.
+    chars += t.role.length + 2 + 1 + MESSAGE_OVERHEAD_RESERVE_CHARS + contentQuoteChars(t.content);
+  }
+  return chars;
+}
+
+/** One message body in the reserve's units: text as sent, each image at the gateway's fixed count. */
+function contentQuoteChars(content: unknown): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return JSON.stringify(content ?? "").length;
+  let chars = 0;
+  let texts = 0;
+  for (const part of content as Array<{ type?: unknown; text?: unknown }>) {
+    if (part?.type === "text" && typeof part.text === "string") {
+      chars += part.text.length;
+      texts++;
+    } else if (part?.type === "image_url" || part?.type === "image") {
+      chars += IMAGE_QUOTE_RESERVE_CHARS;
+    } else {
+      // A part type this tool does not send today: counted whole, the safe side.
+      chars += JSON.stringify(part ?? "").length;
+    }
+  }
+  // The gateway joins text parts with "\n".
+  return chars + Math.max(0, texts - 1);
 }
 
 /**
@@ -418,7 +479,7 @@ function settledThenFailedText(error: unknown, booking: FailedBooking, tail: str
   const partial = error instanceof AcceptedThenFailedError && error.partialText
     ? `\n\nPartial response received before the failure (${error.partialText.length.toLocaleString("en-US")} chars):\n${error.partialText}`
     : "";
-  return `${formatError(extractErrorMessage(error))}\n\n${what} ${tail}${partial}`;
+  return `${formatThrown(error)}\n\n${what} ${tail}${partial}`;
 }
 const RETRY_CHARGES_AGAIN = 'Retrying will incur a second charge — check blockrun_wallet action:"report" first.';
 
@@ -532,8 +593,15 @@ Run blockrun_models to see all available models with pricing.`,
       // freeClient instead — so an eager buildClient() here was constructed and
       // thrown away on every free call. On Solana that is not free: buildClient()
       // -> buildSolanaClient() -> loadSolanaWallet() scans the home directory.
+      //
+      // Its `maxCostPerCall` is the reservation's ceiling (signingCeiling(gate),
+      // utils/budget.ts): the SDK signs whatever a 402 asks, and the estimate
+      // reserved below is the worst case this call can settle at, so a quote
+      // past the tolerance above it — or past what the budget has left — is
+      // refused unsigned. One ceiling for the whole call, routing loop included:
+      // the loop tries several models under ONE reservation.
       let _llm: ApiClient | undefined;
-      const llm = (): ApiClient => (_llm ??= buildClient());
+      const llm = (): ApiClient => (_llm ??= buildClient(signingCeiling(gate)));
 
       // OpenAI-compatible response shaping, forwarded to every call path below.
       const responseFormat = response_format ? ({ type: response_format } as const) : undefined;
@@ -543,8 +611,11 @@ Run blockrun_models to see all available models with pricing.`,
       const promptChars = promptCharSize(message, system, messages);
 
       // Budget gate: global + per-agent enforcement. The tier/model is resolved
-      // AFTER the gate, so reserve the worst case it could settle at.
-      const estimatedCost = estimateChatCost(max_tokens, mode, model, thinking?.budget_tokens, promptChars);
+      // AFTER the gate, so reserve the worst case it could settle at. Sized at
+      // the prompt AS THE GATEWAY QUOTES IT (promptQuoteChars): images at its
+      // fixed per-image count, not their JSON or bytes — this reserve is also
+      // the ceiling the SDK may sign (signingCeiling(gate)).
+      const estimatedCost = estimateChatCost(max_tokens, mode, model, thinking?.budget_tokens, promptQuoteChars(message, system, messages));
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails (the
       // real settled cost is booked separately via recordActualSpend).
@@ -603,7 +674,7 @@ Run blockrun_models to see all available models with pricing.`,
         }
         // Solana without `thinking` falls through to the explicit-model path.
         if (!solanaBlock) return await handleAnthropicNative({
-          client: getAnthropicClient(),
+          client: getAnthropicClient(signingCeiling(gate)),
           model,
           message,
           system,
@@ -678,7 +749,7 @@ Run blockrun_models to see all available models with pricing.`,
         // partial text is still the caller's, so it still rides along.
         const text = booking
           ? settledThenFailedText(error, booking, tail)
-          : `${formatError(extractErrorMessage(error))}${partial ? `\n\nPartial response received before the failure (${partial.length.toLocaleString("en-US")} chars):\n${partial}` : ""}`;
+          : `${formatThrown(error)}${partial ? `\n\nPartial response received before the failure (${partial.length.toLocaleString("en-US")} chars):\n${partial}` : ""}`;
         return {
           content: [{ type: "text" as const, text }],
           ...(partial ? { structuredContent: { partial_response: partial } } : {}),
@@ -733,7 +804,7 @@ Run blockrun_models to see all available models with pricing.`,
       // models fail by crawling and there are several of them to fall through.
       // See FREE_MODEL_TIMEOUT_MS for the measurements behind the numbers.
       const freeClient = routingMode === "free"
-        ? freeUnpaid ? unpaidClient(FREE_MODEL_TIMEOUT_MS) : buildClientWithTimeout(FREE_MODEL_TIMEOUT_MS)
+        ? freeUnpaid ? unpaidClient(FREE_MODEL_TIMEOUT_MS) : buildClientWithTimeout(FREE_MODEL_TIMEOUT_MS, signingCeiling(gate))
         : null;
       const routingClient = freeClient ?? llm();
       const loopStartedAt = Date.now();
@@ -788,13 +859,16 @@ Run blockrun_models to see all available models with pricing.`,
       // Distinguish "every model rejected" from "we ran out of time" — they need
       // different things from the caller (retry vs. pick a paid model), and a bare
       // last-error would have blamed whichever model happened to be slowest.
-      const errorMessage = deadlineHit
-        ? `The free tier did not answer within ${Math.round(FREE_TIER_DEADLINE_MS / 1000)}s. Free-tier capacity is usually saturated when this happens — retry shortly, or pass an explicit model (or a paid mode) to skip the free tier.`
+      const text = deadlineHit
+        ? formatError(`The free tier did not answer within ${Math.round(FREE_TIER_DEADLINE_MS / 1000)}s. Free-tier capacity is usually saturated when this happens — retry shortly, or pass an explicit model (or a paid mode) to skip the free tier.`)
         : lastError
-          ? extractErrorMessage(lastError)
-          : "All models failed";
+          // By type first: when every model's quote was over this call's
+          // signing ceiling, the last error is a SpendLimitError, and its
+          // sentence says nothing was charged — not "fund your wallet".
+          ? formatThrown(lastError)
+          : formatError("All models failed");
       return {
-        content: [{ type: "text", text: formatError(errorMessage) }],
+        content: [{ type: "text", text }],
         isError: true,
       };
       } finally {

@@ -27,7 +27,7 @@ export type Tally = {
   probes: number;
   /** Base charges more than the estimator reserves. */
   short: number;
-  /** Solana charges more than the estimator reserves. */
+  /** Solana or Arc charges more than the estimator reserves (both are Base-built). */
   solShort: number;
   /** Probes that produced no usable quote (no 402, bad header, no `amount`). */
   unreachable: number;
@@ -75,7 +75,7 @@ export function verdict(t: Tally): Verdict {
   const money = t.short || t.solShort || t.catalogueGaps;
   if (money) {
     const why = [
-      t.short || t.solShort ? `an estimator reserves less than the gateway charges${t.solShort ? " (on Solana)" : ""}` : "",
+      t.short || t.solShort ? `an estimator reserves less than the gateway charges${t.solShort ? " (on Solana or Arc)" : ""}` : "",
       t.catalogueGaps
         ? `${t.catalogueGaps} live chat model${t.catalogueGaps === 1 ? "" : "s"} disagree${t.catalogueGaps === 1 ? "s" : ""} with the price table in a direction that costs money`
         : "",

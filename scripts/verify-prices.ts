@@ -48,7 +48,7 @@ import { estimatePhoneCost } from "../src/tools/phone.js";
 import { estimateSearchCost } from "../src/tools/search.js";
 import { estimateCost as estimateImageCost } from "../src/tools/image.js";
 import { estimateExaCost } from "../src/tools/exa.js";
-import { estimateChatCost, promptCharSize } from "../src/tools/chat.js";
+import { estimateChatCost, promptQuoteChars } from "../src/tools/chat.js";
 import { anthropicCallCost } from "../src/tools/chat-anthropic.js";
 import { estimateVideoCost } from "../src/tools/video.js";
 import { MARKETS_PRICE_USD } from "../src/tools/markets.js";
@@ -82,6 +82,14 @@ import { longContextSteps, platformFeePercentOf, verdict } from "./verify-prices
 // users, which is a release blocker exactly like a Base shortfall.
 const BASE = "https://blockrun.ai/api/v1/";
 const SOL = "https://sol.blockrun.ai/api/v1/";
+// Circle's Arc: the same EVM key pays there (utils/wallet.ts ARC_API_URL), and
+// it is a separate deployment that reprices on its own (2026-12-01). Every
+// estimator is built off Base, and since 0.56.6 every SDK-driven path signs at
+// most the estimate plus the quote tolerance (utils/budget.ts,
+// maxCostPerCallFor) — so a route dearer on Arc than the reserve is not only an
+// under-reserve, it is one tolerance step from a hard refusal. Probed like
+// Solana: unpaid, no payment header, the quote read off the 402.
+const ARC = "https://arc.blockrun.ai/api/v1/";
 // The public price sheet the ACCOUNT rail bills chat from (see the header).
 // Free, unauthenticated, and not the /v1/models population: it carries the
 // hidden-but-served SKUs that the catalogue omits, which is exactly the set
@@ -98,6 +106,8 @@ type Probe = {
   path: string;
   body?: unknown; // present => POST
   expected: number; // what our estimator reserves
+  // What it reserves on Arc, when that differs (search still bills per source there).
+  arcExpected?: number;
   // Some estimators reserve a deliberate worst-case (blockrun_chat cannot know
   // which model a tier will settle on until after the call). For those, over-
   // reserving is the design, not drift — but under-reserving is still a bug.
@@ -170,8 +180,8 @@ const PROBES: Probe[] = [
   { label: "modal exec", path: "modal/sandbox/exec", body: { sandbox_id: "x", command: ["echo"] }, expected: estimateModalCost("sandbox/exec", {}) },
 
   // Count-priced: search bills per RESULT, and the fee applies once.
-  { label: "search max_results=10", path: "search", body: { query: "t", sources: ["web"], max_results: 10 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 10 }) },
-  { label: "search max_results=20", path: "search", body: { query: "t", sources: ["web"], max_results: 20 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 20 }) },
+  { label: "search max_results=10", path: "search", body: { query: "t", sources: ["web"], max_results: 10 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 10 }), arcExpected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 10 }, "arc") },
+  { label: "search max_results=20", path: "search", body: { query: "t", sources: ["web"], max_results: 20 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 20 }), arcExpected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 20 }, "arc") },
 
   { label: "phone/lookup", path: "phone/lookup?phone_number=%2B15555550100", expected: estimatePhoneCost("phone/lookup", true) },
   { label: "phone/lookup/fraud", path: "phone/lookup/fraud?phone_number=%2B15555550100", expected: estimatePhoneCost("phone/lookup/fraud", true) },
@@ -320,7 +330,7 @@ const PROBES: Probe[] = [
       label: `chat balanced ${chars / 1000}k chars`,
       path: "chat/completions",
       body: { model: "openai/gpt-5.6-terra", messages: [{ role: "user", content: message }], max_tokens: 1024 },
-      expected: estimateChatCost(1024, "balanced", undefined, undefined, promptCharSize(message)),
+      expected: estimateChatCost(1024, "balanced", undefined, undefined, promptQuoteChars(message)),
       allowOver: true,
     };
   })),
@@ -347,7 +357,7 @@ const PROBES: Probe[] = [
       label: `chat ${mode} 100k (${worstMember.split("/")[1]})`,
       path: "chat/completions",
       body: { model: worstMember, messages: [{ role: "user", content: message }], max_tokens: 1024 },
-      expected: estimateChatCost(1024, mode, undefined, undefined, promptCharSize(message)),
+      expected: estimateChatCost(1024, mode, undefined, undefined, promptQuoteChars(message)),
       allowOver: true,
     };
   }),
@@ -374,9 +384,45 @@ const PROBES: Probe[] = [
       label: `chat explicit ${model.split("/")[1]} 100k`,
       path: "chat/completions",
       body: { model, messages: [{ role: "user", content: message }], max_tokens: 1024 },
-      expected: estimateChatCost(1024, undefined, model, undefined, promptCharSize(message)),
+      expected: estimateChatCost(1024, undefined, model, undefined, promptQuoteChars(message)),
       allowOver: true,
     };
+  })),
+  // VISION. The gateway quotes each image at a fixed 1,000 tokens (x1.2), on
+  // both routes, whatever its size; the reserve used to count an image_url at
+  // its ~80-char JSON, so claude-opus-5 with four images was refused unsigned
+  // once the reserve became the SDK's signing ceiling. Probed on both routes:
+  // /v1/chat/completions (Solana's path for claude-*, every rail's for the
+  // rest) and /v1/messages (Base's native path). URL images: the quote is
+  // computed before payment and never fetches them.
+  ...["anthropic/claude-opus-5", "anthropic/claude-sonnet-5"].flatMap((model) => [4, 10].flatMap((n) => {
+    const images = Array.from({ length: n }, (_, i) => `https://example.com/photos/product-${i}.jpg`);
+    const history = [{ role: "user", content: [{ type: "text", text: "Compare these product photos." }, ...images.map((url) => ({ type: "image_url", image_url: { url } }))] }];
+    const expected = estimateChatCost(1024, undefined, model, undefined, promptQuoteChars("Which is best?", undefined, history));
+    const short = model.split("/")[1];
+    return [
+      {
+        label: `chat ${short} + ${n} images`,
+        path: "chat/completions",
+        body: { model, max_tokens: 1024, messages: [...history, { role: "user", content: "Which is best?" }] },
+        expected,
+        allowOver: true,
+      },
+      {
+        label: `messages ${short} + ${n} images`,
+        path: "messages",
+        body: {
+          model,
+          max_tokens: 1024,
+          messages: [
+            { role: "user", content: [{ type: "text", text: "Compare these product photos." }, ...images.map((url) => ({ type: "image", source: { type: "url", url } }))] },
+            { role: "user", content: "Which is best?" },
+          ],
+        },
+        expected,
+        allowOver: true,
+      },
+    ];
   })),
 ];
 
@@ -399,15 +445,34 @@ let solMissing = 0; // route not served on Solana at all
 let solSubstituted = 0; // Solana quotes a DIFFERENT product than Base for the same request
 const solNotes: string[] = [];
 const solSubstitutions: string[] = [];
+let arcShort = 0; // reserve < what ARC charges -> genuine under-reserve, blocker
+let arcCovered = 0; // Arc quoted and the reserve covers it
+let arcMissing = 0; // route not served on Arc (or not quotable unpaid)
+const arcNotes: string[] = [];
 
-console.log(`Verifying ${PROBES.length} routes against live 402 quotes on BOTH gateways (free — no payment attached)\n`);
+console.log(`Verifying ${PROBES.length} routes against live 402 quotes on Base, Solana and Arc (free — no payment attached)\n`);
 
 for (const probe of PROBES) {
-  // Both chains at once so adding the second gateway costs no wall-clock.
-  const [liveQ, solQ] = await Promise.all([
+  // All chains at once so adding a gateway costs no wall-clock.
+  const [liveQ, solQ, arcQ] = await Promise.all([
     quote(BASE, probe.path, probe.body),
     quote(SOL, probe.path, probe.body),
+    quote(ARC, probe.path, probe.body),
   ]);
+  // Arc first and on its own: direction only, like Solana. The reserve (built
+  // off Base) has to cover what Arc charges, or an agent on Arc is under-
+  // reserved and, past the tolerance, refused outright.
+  if (!probe.expectRefused) {
+    if (typeof arcQ === "string") {
+      arcMissing++;
+      arcNotes.push(`${probe.label}: Arc ${arcQ}`);
+    } else if (arcQ.usd - (probe.arcExpected ?? probe.expected) > EPSILON) {
+      arcShort++;
+      arcNotes.push(`BLOCKER ${probe.label}: Arc charges $${arcQ.usd.toFixed(6)} but we reserve only $${(probe.arcExpected ?? probe.expected).toFixed(6)}${arcQ.description ? ` ("${arcQ.description}")` : ""}`);
+    } else {
+      arcCovered++;
+    }
+  }
   if (probe.expectRefused) {
     // The guard says this cannot render; the gateway is expected to refuse
     // it unpaid. Either side quoting it is the finding, on whichever chain.
@@ -542,6 +607,8 @@ if (solMissing) {
   console.log("  Not served on Solana — an agent that switched chains gets a 404/503, not a cheaper call:");
   for (const n of solNotes) console.log(`    ${n}`);
 }
+console.log(`Arc: ${arcShort} under-reserved (BLOCKER), ${arcCovered} covered by the reserve, ${arcMissing} not served or not quotable unpaid`);
+for (const n of arcNotes) console.log(`    ${n}`);
 // ---- CATALOGUE SWEEP ----
 //
 // Everything above checks rows the chat price table HAS. This checks the rows it
@@ -669,10 +736,11 @@ let catalogueUnreachable = 0;
 const CATALOGUES: Array<[string, () => Promise<CatalogueModel[] | string>]> = [
   ["Base", () => catalogue(BASE)],
   ["Solana", () => catalogue(SOL)],
+  ["Arc", () => catalogue(ARC)],
   ["Account (pricing sheet)", accountSheet],
 ];
 console.log("\nCatalogue sweep: every live chat model must be covered by its price row, by the default, or by FREE_CHAT_MODELS");
-console.log("  (Base and Solana: GET /v1/models. Account rail: the public sheet api.blockrun.ai bills chat from — its other routes cannot be quoted without a key that would be charged.)");
+console.log("  (Base, Solana and Arc: GET /v1/models. Account rail: the public sheet api.blockrun.ai bills chat from — its other routes cannot be quoted without a key that would be charged.)");
 for (const [name, read] of CATALOGUES) {
   const models = await read();
   if (typeof models === "string") {
@@ -860,7 +928,9 @@ const result = verdict({
   // The ledger rows count toward the unreachable tolerance like any probe.
   probes: PROBES.length + LEDGER_PROBES.length,
   short,
-  solShort,
+  // A route Arc charges more for than the reserve is the same blocker as one
+  // Solana does: the estimators are Base-built and the agent can be on Arc.
+  solShort: solShort + arcShort,
   unreachable,
   catalogueGaps: catalogueGaps.length,
   catalogues: CATALOGUES.length + 1, // + the account rail's own catalogue (fee only)

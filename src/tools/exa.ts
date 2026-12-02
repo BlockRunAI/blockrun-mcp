@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
 import { reserveBudget, recordSpending, recordActualSpend } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { asStructuredContent, coerceBody } from "../utils/body.js";
@@ -92,7 +93,7 @@ Full request/response shapes + worked research workflows in the \`exa-research\`
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const client = buildClient() as unknown as RawClient;
+          const client = buildClient(signingCeiling(gate)) as unknown as RawClient;
           const endpoint = `/v1/exa/${cleanPath}`;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawPost(client, endpoint, body ?? {});

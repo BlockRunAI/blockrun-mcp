@@ -4,8 +4,10 @@ import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
 import { PaymentError } from "@blockrun/llm";
 import { BudgetExceededError, assertQuoteNearEstimate, reReserveIfHigher, recordActualSpend, reserveBudget } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { withTxFee } from "../utils/tx-fee.js";
-import { formatError } from "../utils/errors.js";
+import { formatError, isExplicitlyUncharged } from "../utils/errors.js";
+import { classifySdkPaymentError, isSdkPaymentInDoubt, sdkPaymentErrorText } from "../utils/sdk-errors.js";
 import { launchTopUp } from "../utils/onramp.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
@@ -673,15 +675,21 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // timeout here is booked as well; that is the conservative
             // direction, and the gateway answers the probe in well under a
             // second, so it is a far narrower window than the render.
+            // A fresh client carrying this call's signing ceiling
+            // (signingCeiling(gate), utils/signing-ceiling.ts): the SDK reads the 402
+            // and signs it, so without one a quote far above estimateCost was
+            // paid and booked at observedUsd. Now it is refused unsigned
+            // (SpendLimitError), like the Solana branch's assertQuoteNearEstimate.
+            const imageClient = getImageClient(signingCeiling(gate));
             const response = await sendPaid(paid, () => action === "edit"
-              ? getImageClient().edit(prompt, normalizedImage!, {
+              ? imageClient.edit(prompt, normalizedImage!, {
                   model: selectedModel,
                   size,
                   ...(normalizedMask ? { mask: normalizedMask } : {}),
                 })
               // No quality option: the SDK forwards any truthy value and the
               // gateway 400s all of them for these models (see the schema).
-              : getImageClient().generate(prompt, { model: selectedModel, size }), observedUsd);
+              : imageClient.generate(prompt, { model: selectedModel, size }), observedUsd);
             book(null, observedUsd);
             billedUsd = observedUsd;
             imageUrl = response.data?.[0]?.url;
@@ -755,12 +763,37 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             isError: true,
           };
         }
+        // @blockrun/llm's typed payment errors (Base's ImageClient), read by
+        // TYPE and ahead of both branches below: SpendLimitError,
+        // PaymentReplayError and RedirectRefusedError all subclass
+        // PaymentError, which the last branch reads as "out of funds" and
+        // answers by opening a card top-up — for a quote this call's ceiling
+        // refused unsigned, or for a payment that may already have settled.
+        // And the in-flight tracker reads the replay's 402 / the redirect's
+        // 3xx as an answer, so it would not book the in-doubt ones either.
+        const sdk = classifySdkPaymentError(err);
+        if (sdk && (sdk.kind !== "rejected" || sdk.inDoubt)) {
+          const text = sdkPaymentErrorText(err) ?? formatError(errMsg);
+          if (!isSdkPaymentInDoubt(err)) return { content: [{ type: "text", text }], isError: true };
+          // Booked at what the Base success path books (ledgerFallback of the
+          // reserve), as a precaution: over-counting is recoverable,
+          // under-counting a real charge invites a second render.
+          const precautionUsd = ledgerFallback(estimatedCostForCatch);
+          recordActualSpend(budget, null, precautionUsd, agent_id);
+          return {
+            content: [{ type: "text", text: `${text} $${precautionUsd.toFixed(4)} has been booked against your budget as a precaution.` }],
+            isError: true,
+          };
+        }
         // A paid request that never answered on the wallet rails (or an SDK
         // call that dropped mid-payment on Base): the gateway settles on its
         // own clock, so this is booked and said out loud.
         const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCostForCatch, what: "Image generation" });
         if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
-        if (err instanceof PaymentError) {
+        // A refusal the SDK made BEFORE signing (4.6's authorization-lifetime
+        // cap: "Refusing to sign: … Nothing was signed or sent.") is a
+        // PaymentError too, and the wallet was never asked: no top-up for it.
+        if (err instanceof PaymentError && !isExplicitlyUncharged(errMsg)) {
           return {
             content: [{ type: "text", text: `Image generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
             isError: true,

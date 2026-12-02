@@ -18,7 +18,8 @@ import { getPublicClient } from "./setup.js";
 import { loadState, saveState } from "./creds.js";
 import { declinedResult, type SpendGate, type ToolResult } from "./transactions.js";
 import type { BudgetState } from "../../types.js";
-import { recordActualSpend, reserveBudget } from "../budget.js";
+import { maxCostPerCallUnbudgeted, recordActualSpend, reserveBudget } from "../budget.js";
+import { classifySdkPaymentError } from "../sdk-errors.js";
 import { parseUsdAmount } from "./amounts.js";
 
 const FUND_FEE_USD = 0.01;
@@ -44,10 +45,30 @@ const FUND_GUIDANCE =
  * processed). A timeout, a dropped socket, a 5xx, or a success:false body all
  * arrive after the gateway may have handed the authorization to the
  * facilitator — outcome unknown.
+ *
+ * Classified by the SDK error's TYPE (utils/sdk-errors.ts), not its name
+ * alone: since @blockrun/llm 4.x three PaymentError subclasses mean different
+ * things here, and two of them carry a 4xx/3xx `statusCode` that the status
+ * rule below would otherwise read as a definite refusal.
+ *
+ *   - SpendLimitError: the fee quote was over this call's `maxCostPerCall`, so
+ *     the SDK refused it before signing. The gateway had answered the unpaid
+ *     POST with that 402 — it does not forward a deposit it has not been paid
+ *     to relay. Definite: nothing moved.
+ *   - PaymentReplayError (402, `PAYMENT_REPLAY`): the gateway had SEEN this
+ *     fee authorization before, so an earlier send of this very request may
+ *     have been processed and the deposit forwarded. NOT definite — clearing
+ *     the pending guard here would let the next call sign a second transfer.
+ *   - RedirectRefusedError (3xx): the request — whose body carries the signed
+ *     deposit authorization even on the unpaid first POST — reached the
+ *     gateway's origin and was answered with a redirect the SDK would not
+ *     follow. Whether the origin acted on it first is unknown. NOT definite.
  */
-function isDefiniteFundRejection(err: unknown): boolean {
-  const e = err as { name?: string; statusCode?: unknown } | undefined;
-  if (e?.name === "PaymentError") return true;
+export function isDefiniteFundRejection(err: unknown): boolean {
+  const sdk = classifySdkPaymentError(err);
+  // A refusal the SDK itself tagged paid-or-in-doubt proves nothing either.
+  if (sdk) return sdk.kind === "spend_limit" || (sdk.kind === "rejected" && !sdk.inDoubt);
+  const e = err as { statusCode?: unknown } | undefined;
   return typeof e?.statusCode === "number" && e.statusCode >= 400 && e.statusCode < 500;
 }
 // The Polymarket bridge does NOT process Base-USDC deposits below this — a
@@ -241,7 +262,12 @@ export async function fundVault(input: {
       // and relays the deposit authorization to the CDP facilitator (pays gas).
       // Arm the guard BEFORE the POST: a crash mid-request must leave it set.
       saveState({ pendingFund: { amountUsd, deadline } });
-      const client = new BlockrunClient({ privateKey });
+      // The fee's signing ceiling: the SDK signs whatever the fee 402 asks, and
+      // the ledger reserved FUND_FEE_USD. The reservation's ceiling when there
+      // is a ledger (tolerance + budget headroom, held — utils/budget.ts), the
+      // tolerance alone when this was wired without one.
+      const maxCostPerCall = feeGate ? feeGate.maxCostPerCall() : maxCostPerCallUnbudgeted(FUND_FEE_USD);
+      const client = new BlockrunClient({ privateKey, maxCostPerCall });
       let result: {
         success?: boolean;
         funded?: boolean;
@@ -275,6 +301,15 @@ export async function fundVault(input: {
         const msg = err instanceof Error ? err.message : String(err);
         if (isDefiniteFundRejection(err)) {
           saveState({ pendingFund: undefined });
+          const sdk = classifySdkPaymentError(err);
+          if (sdk?.kind === "spend_limit") {
+            return {
+              text: `Funding refused: the gateway asked $${sdk.quotedUsd.toFixed(6)} for the funding fee, more than the ` +
+                `$${sdk.limitUsd.toFixed(6)} this server lets it sign for a $${FUND_FEE_USD} fee. The fee was never signed and ` +
+                `the gateway does not forward a deposit it has not been paid to relay — nothing moved, nothing was charged.`,
+              isError: true,
+            };
+          }
           return { text: `Funding failed: ${msg}. The gateway rejected the request before forwarding it — nothing moved.`, isError: true };
         }
         // The fee payment left with the request; book the estimate rather than
