@@ -19,6 +19,7 @@ import { openUrl } from "./qr.js";
 import { getChain, getOrCreateWalletKey, getWalletInfo } from "./wallet.js";
 import { isApiKeyMode, PORTAL_CREDITS_URL } from "./auth.js";
 import { privateKeyToAccount } from "viem/accounts";
+import { BASE_NETWORK, evmPaymentTerms } from "./payment-terms.js";
 import {
   createPaymentPayload,
   parsePaymentRequired,
@@ -52,7 +53,13 @@ export async function mintOnrampUrl(address: string): Promise<string> {
 
   const prHeader = resp402.headers.get("payment-required") || resp402.headers.get("PAYMENT-REQUIRED");
   if (!prHeader) throw new Error("no PAYMENT-REQUIRED header in 402 response");
-  const details = extractPaymentDetails(parsePaymentRequired(prHeader));
+  const paymentRequired = parsePaymentRequired(prHeader);
+  const details = extractPaymentDetails(paymentRequired, BASE_NETWORK);
+  // Coinbase Onramp is Base-only and this endpoint is the Base gateway's: the
+  // authorization is signed for eip155:8453 or not at all, and never for more
+  // than the 1h ceiling (utils/payment-terms.ts). Free or not, a signature for
+  // another chain is a signature this wallet never meant to give.
+  const terms = evmPaymentTerms(paymentRequired, details, "base");
 
   // The $0 is a contract, and this is where it is enforced. Every media tool's
   // out-of-funds catch lands here — including on wallets that DO hold USDC (a
@@ -80,11 +87,12 @@ export async function mintOnrampUrl(address: string): Promise<string> {
     account.address,
     details.recipient,
     details.amount,
-    details.network || "eip155:8453",
+    terms.network,
     {
       resourceUrl: details.resource?.url || ONRAMP_ENDPOINT,
       resourceDescription: details.resource?.description || "Mint a Coinbase Onramp link to fund this wallet",
-      maxTimeoutSeconds: details.maxTimeoutSeconds || 300,
+      maxTimeoutSeconds: terms.maxTimeoutSeconds,
+      asset: details.asset,
       extra: details.extra,
     }
   );

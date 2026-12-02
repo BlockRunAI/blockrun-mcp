@@ -51,7 +51,7 @@ mock.module("../src/utils/wallet.js", {
   },
 });
 const baseDetails = () => ({
-  network: "solana:mainnet",
+  network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
   recipient: "recipient",
   amount: "500000",
   extra: { feePayer: "fee-payer" },
@@ -63,7 +63,7 @@ mock.module("@blockrun/llm", {
   namedExports: {
     SolanaLLMClient: { SOLANA_API_URL: "https://sol.blockrun.ai/api" },
     PaymentError: FakePaymentError,
-    SOLANA_NETWORK: "solana:mainnet",
+    SOLANA_NETWORK: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     solanaPublicKey: async () => WALLET,
     solanaKeyToBytes: async () => SECRET,
     // The payment-signer tripwire: every call is a signed SPL transfer.
@@ -107,7 +107,10 @@ const videoSubmit = () => ({ status: 202, ok: true, headers: headers(), json: as
 const pending = (status = "in_progress") => ({ status: 202, ok: true, headers: headers(), json: async () => ({ status, payment_status: "not_charged" }) });
 const completion402 = () => ({ status: 402, ok: false, headers: headers({ "payment-required": "completion-challenge" }), json: async () => ({ error: "Payment Required", status: "completed", id: "vid_1" }) });
 const settled = () => ({ status: 200, ok: true, headers: headers({ "x-payment-receipt": "solana-tx" }), json: async () => ({ status: "completed", data: [{ url: "https://blockrun.ai/media/vid_1.mp4" }] }) });
-const fast = { pollBudgetMs: 10_000, pollIntervalMs: 1, resignIntervalMs: 60_000, submitMaySettle: false };
+// paidPollSpacingMs:0 — these scripts are a strict sequence of answers; the
+// spacing of delivery polls (and the proof retries between them) has its own
+// suite, test/solana-delivery-polls.test.ts.
+const fast = { pollBudgetMs: 10_000, pollIntervalMs: 1, submitMaySettle: false, paidPollSpacingMs: 0 };
 
 // ---- the proof itself ----
 
@@ -280,8 +283,12 @@ for (const [label, endpoint, pollPath, kind] of [
     const r = await solanaPaidAsyncPost(endpoint, { prompt: "t" }, { ...fast, submitMaySettle: true });
     assert.equal(r.paidUsd, 0.5);
     assert.deepEqual(gets().map(hasProof), [true, false, false, false], "never back to the proof");
-    assert.ok(gets().slice(1).every((g) => typeof g.headers["PAYMENT-SIGNATURE"] === "string"));
-    assert.equal(paymentsSigned, 2, "the submit + one fresh re-sign before the first paid poll");
+    // The submit's transaction has landed, and the gateway's verification of
+    // a paid poll rejects a landed transaction: the first delivery poll signs
+    // a fresh one (pinned, verified, not charged), and the next reuse it while
+    // it is young.
+    assert.deepEqual(gets().slice(1).map((g) => g.headers["PAYMENT-SIGNATURE"]), ["signed-svm-payment-2", "signed-svm-payment-2", "signed-svm-payment-2"]);
+    assert.equal(paymentsSigned, 2, "the submit + one fresh signature before the first paid poll");
     assert.equal(errLog.mock.callCount(), 1);
     const line = String(errLog.mock.calls[0].arguments[0]);
     assert.match(line, /refused the ownership proof.*404.*aud_1/);

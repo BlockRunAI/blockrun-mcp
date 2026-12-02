@@ -9,6 +9,7 @@ import { formatError, isPaymentRejectionError } from "../utils/errors.js";
 import { fetchWithTimeout } from "../utils/http.js";
 import { sendPaid, settleGiveUp, trackPaidRequest, type PaidRequest } from "../utils/in-flight.js";
 import { parseCostHeader } from "../utils/api-key-call.js";
+import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import type { BudgetState } from "../types.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveSolanaKey } from "../utils/wallet.js";
 import { PORTAL_CREDITS_URL, apiAuthHeaders, isApiKeyMode, requireWalletMode } from "../utils/auth.js";
@@ -132,7 +133,11 @@ async function payAndPostJson(
   if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
   const paymentRequired = parsePaymentRequired(prHeader);
-  const details = extractPaymentDetails(paymentRequired);
+  const rail = getChain() === "arc" ? "arc" : "base";
+  const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
+  // Network = the active rail, lifetime within the 1h ceiling — refused
+  // unsigned otherwise (utils/payment-terms.ts).
+  const terms = evmPaymentTerms(paymentRequired, details, rail, 120);
 
   onQuote?.(amountToUsd(details.amount), details.resource?.description);
   const paymentPayload = await createPaymentPayload(
@@ -140,11 +145,13 @@ async function payAndPostJson(
     account.address,
     details.recipient,
     details.amount,
-    details.network || "eip155:8453",
+    terms.network,
     {
       resourceUrl: details.resource?.url || url,
       resourceDescription: details.resource?.description || fallbackDescription,
-      maxTimeoutSeconds: Math.max(details.maxTimeoutSeconds || 0, 120),
+      maxTimeoutSeconds: terms.maxTimeoutSeconds,
+      // The SDK refuses a 402 whose asset is not USDC on this network.
+      asset: details.asset,
       extra: details.extra,
     }
   );

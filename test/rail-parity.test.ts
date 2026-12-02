@@ -50,6 +50,8 @@ const DELEGATED_402 = ["markets.ts", "exa.ts", "defi.ts", "rpc.ts", "search.ts",
 // ---------------------------------------------------------------------------
 type Rail = "base" | "solana" | "account";
 let rail: Rail = "base";
+// Which EVM chain the wallet is on when rail is "base": Base, or Arc (same key).
+let evmChain: "base" | "arc" = "base";
 const TEST_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 const SOL_PUBKEY = "So1anaPubkey1111111111111111111111111111111";
 
@@ -92,7 +94,7 @@ mock.module("../src/utils/wallet.js", {
   namedExports: {
     getApiBase: () => (rail === "account" ? "https://api.blockrun.ai" : rail === "solana" ? "https://sol.blockrun.ai/api" : "https://blockrun.ai/api"),
     resolveGatewayUrl: (u: string) => (u.startsWith("http") ? u : `https://blockrun.ai/api${u.startsWith("/api/") ? u.slice(4) : u}`),
-    getChain: () => (rail === "solana" ? "solana" : "base"),
+    getChain: () => (rail === "solana" ? "solana" : evmChain),
     getOrCreateWalletKey: () => {
       if (rail !== "base") throw new Error(`the EVM wallet must not be touched on the ${rail} rail`);
       return TEST_KEY;
@@ -136,13 +138,22 @@ mock.module("../src/utils/ssrf.js", {
 // in-flight booking. `paymentsSigned` is the tripwire for "nothing signed".
 let quotedAmount = "0";
 let paymentsSigned = 0;
+// Overrides for the 402's terms (network, lifetime, asset), and what the EVM
+// signer was actually handed: createPaymentPayload(key, from, to, amount, network, options).
+let termsOverride: Record<string, unknown> = {};
+let evmSigned: Array<{ network: unknown; options: Record<string, unknown> }> = [];
+const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 class FakePaymentError extends Error { constructor(m: string) { super(m); this.name = "PaymentError"; } }
 mock.module("@blockrun/llm", {
   namedExports: {
     PaymentError: FakePaymentError,
-    SOLANA_NETWORK: "solana:mainnet",
+    SOLANA_NETWORK: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     SolanaLLMClient: { SOLANA_API_URL: "https://sol.blockrun.ai/api" },
-    createPaymentPayload: async () => { paymentsSigned++; return "0xpaymentpayloadmock"; },
+    createPaymentPayload: async (...args: unknown[]) => {
+      paymentsSigned++;
+      evmSigned.push({ network: args[4], options: args[5] as Record<string, unknown> });
+      return "0xpaymentpayloadmock";
+    },
     createSolanaPaymentPayload: async () => { paymentsSigned++; return "solana-payment-payload"; },
     solanaKeyToBytes: async () => new Uint8Array(64),
     solanaPublicKey: async () => SOL_PUBKEY,
@@ -150,10 +161,12 @@ mock.module("@blockrun/llm", {
     extractPaymentDetails: () => ({
       amount: quotedAmount,
       recipient: rail === "solana" ? "Recipient111111111111111111111111111111111" : "0x0000000000000000000000000000000000000001",
-      network: rail === "solana" ? "solana:mainnet" : "eip155:8453",
+      network: rail === "solana" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : "eip155:8453",
       resource: { url: "https://blockrun.ai/api/v1/x", description: "BlockRun media" },
       maxTimeoutSeconds: 600,
+      ...(rail === "solana" ? {} : { asset: BASE_USDC }),
       extra: rail === "solana" ? { feePayer: "FeePayer1111111111111111111111111111111111" } : {},
+      ...termsOverride,
     }),
   },
 });
@@ -261,6 +274,7 @@ const ROWS: Array<{
 
 beforeEach(() => {
   script = []; fetchCalls = 0; paymentsSigned = 0; clockOffset = 0;
+  termsOverride = {}; evmSigned = []; evmChain = "base";
   imageSdk = async () => ({ data: [{ url: "https://blockrun.ai/media/x.png" }] });
 });
 
@@ -608,3 +622,102 @@ test("the matrix covers every paid tool in the directory", () => {
   }
   assert.deepEqual(unclassified, [], `paid tools missing from the rail-parity matrix: ${unclassified.join(", ")}`);
 });
+
+// ---------------------------------------------------------------------------
+// Cell: the 402's TERMS on every hand-rolled EVM signature (video, music,
+// speech, realface; onramp has its own suite). The network must be the active
+// rail's CAIP-2 exactly, the lifetime a whole number of seconds in (0, 3600],
+// and the asset is handed to the SDK so its USDC check runs. A refusal signs
+// nothing, sends nothing carrying a payment, and books nothing.
+// ---------------------------------------------------------------------------
+const EVM_MANUAL = ROWS.filter((r) => r.name !== "image");
+
+for (const row of EVM_MANUAL) {
+  const refusals: Array<[string, Record<string, unknown>, RegExp]> = [
+    ["Base Sepolia (84532)", { network: "eip155:84532" }, /Expected a Base payment quote/],
+    ["Arc while the wallet is on Base", { network: "eip155:5042" }, /Expected a Base payment quote/],
+    ["Ethereum mainnet", { network: "eip155:1" }, /Expected a Base payment quote/],
+    ["no network at all", { network: undefined }, /Expected a Base payment quote/],
+    ["a year-long authorization", { maxTimeoutSeconds: 31_536_000 }, /authorization valid for 31536000 seconds/],
+    ["one second over the ceiling", { maxTimeoutSeconds: 3601 }, /authorization valid for 3601 seconds/],
+    ["a negative lifetime", { maxTimeoutSeconds: -1 }, /authorization valid for -1 seconds/],
+    ["a string lifetime", { maxTimeoutSeconds: "600" }, /authorization valid for "600" seconds/],
+  ];
+  for (const [label, override, says] of refusals) {
+    test(`${row.name} on Base: a 402 with ${label} is refused unsigned and books nothing`, async () => {
+      rail = "base";
+      quotedAmount = micro(row.reserve);
+      termsOverride = override;
+      // Only the unpaid quote: anything more is a request after the refusal.
+      script = [resp402];
+      const { call, budget } = harness(row.register);
+      const res = await call(row.args);
+      const t = text(res);
+      assert.equal(res.isError, true, t);
+      assert.match(t, says, t);
+      assert.match(t, /no charge was made/i, t);
+      assert.equal(paymentsSigned, 0, `${row.name}: nothing signed`);
+      assert.equal(fetchCalls, 1, `${row.name}: nothing sent after the quote`);
+      assert.equal(budget.spent, 0, `${row.name}: nothing booked`);
+    });
+  }
+
+  test(`${row.name} on Base: the signer gets eip155:8453, the 402's asset, and a lifetime within the ceiling`, async () => {
+    rail = "base";
+    quotedAmount = micro(row.reserve);
+    script = row.base();
+    const { call } = harness(row.register);
+    await call(row.args);
+    assert.equal(evmSigned.length, 1, `${row.name}: one signature`);
+    assert.equal(evmSigned[0].network, "eip155:8453");
+    assert.equal(evmSigned[0].options.asset, BASE_USDC, "the asset reaches the SDK, so its USDC check runs");
+    const life = evmSigned[0].options.maxTimeoutSeconds as number;
+    assert.ok(Number.isInteger(life) && life > 0 && life <= 3600, `${row.name}: signed lifetime ${life}`);
+  });
+
+  test(`${row.name} on Arc: eip155:5042 is signed, and a Base quote is refused`, async () => {
+    rail = "base";
+    evmChain = "arc";
+    quotedAmount = micro(row.reserve);
+    termsOverride = { network: "eip155:8453" };
+    script = [resp402];
+    const refused = harness(row.register);
+    const res = await refused.call(row.args);
+    assert.match(text(res), /Expected an Arc payment quote/, text(res));
+    assert.equal(paymentsSigned, 0);
+
+    termsOverride = { network: "eip155:5042", asset: "0x3600000000000000000000000000000000000000" };
+    script = row.base();
+    fetchCalls = 0;
+    await harness(row.register).call(row.args);
+    assert.equal(evmSigned.length, 1);
+    assert.equal(evmSigned[0].network, "eip155:5042");
+  });
+}
+
+// A paid poll whose redirect fetchWithTimeout refused (utils/http.ts) is an
+// answer. The Base poll loops swallowed every fetch error as a transient
+// disconnect and re-sent the payment header until the deadline.
+for (const name of ["video", "music"] as const) {
+  test(`${name} on Base: a paid poll refused for a cross-origin redirect is surfaced at once, not retried`, async () => {
+    rail = "base";
+    const row = ROWS.find((r) => r.name === name)!;
+    quotedAmount = micro(row.reserve);
+    let polls = 0;
+    const refused = () => {
+      polls++;
+      // Ends the loop if it does retry, instead of nine minutes of real time.
+      clockOffset += 3_600_000;
+      throw Object.assign(new Error("Refusing to follow a 302 redirect from https://blockrun.ai to https://evil.example with a payment header attached; nothing was sent to https://evil.example."), { name: "PaidRedirectError", statusCode: 302 });
+    };
+    script = [resp402, respSubmit202(`${name}_1`), refused, refused, refused];
+    const { call, budget } = harness(row.register);
+    const res = await call(row.args);
+    const t = text(res);
+    assert.equal(res.isError, true, t);
+    assert.match(t, /Refusing to follow a 302 redirect/, t);
+    assert.equal(polls, 1, "one refused poll, no retries");
+    assert.equal(budget.spent, 0, "a redirect is an answer, not a request that may have settled");
+    script = [];
+  });
+}

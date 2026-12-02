@@ -1,5 +1,67 @@
 # Changelog
 
+## Unreleased
+
+### Fixed — payment terms, redirects and poll signatures on the money path
+
+Reported in an outside threat model (source review).
+
+- **A payment is signed only for the active chain.** Every hand-rolled x402
+  signature (music, video, speech, realface, the card-onramp link, and the
+  Solana helper behind music, video, image, speech and realface) now requires
+  the 402's network to be the active wallet's CAIP-2: `eip155:8453` on Base,
+  `eip155:5042` on Arc, Solana mainnet on Solana (short or full genesis form).
+  Anything else — Base Sepolia, Arc while on Base, Solana devnet — is refused
+  before signing. The 402's `asset` is passed to the SDK so its USDC check
+  runs, and a Solana quote for any mint but USDC is refused. The payee is
+  deliberately not pinned: BlockRun settles to more than one treasury.
+- **Authorization lifetime is capped at one hour.** A 402 whose
+  `maxTimeoutSeconds` is not a whole number of seconds in 1–3600 is refused
+  rather than clamped: a clamped authorization no longer matches the terms the
+  gateway checks, and could be rejected after its nonce was spent. The tools'
+  own floors (600s for music and video, 120s for realface) still apply.
+- **A payment header never follows a redirect to another host — on the
+  MCP's own requests.** Node's fetch keeps `PAYMENT-SIGNATURE` / `X-PAYMENT` on
+  a cross-origin redirect. `fetchWithTimeout` now follows redirects by hand for
+  any request carrying one: same-origin hops are followed (the gateway's
+  trailing-slash 308 keeps working), a cross-origin hop is refused before
+  anything is sent there, and a 301/302/303 that would turn a paid POST into a
+  GET is refused. The Base and Solana poll loops surface the refusal instead
+  of retrying it. This covers the requests the MCP makes itself: music, video,
+  speech and realface submits and polls, the onramp link, and the Solana
+  helper. It does **not** yet cover the paths where `@blockrun/llm` sends the
+  payment: paid chat, Base image, the native Anthropic client and the
+  Polymarket fee. Those get the same rule with the `@blockrun/llm` upgrade.
+- **Solana polls sign far fewer payments, and never abandon a paid job.** The
+  proactive re-sign every 20s (about 45 signatures per job) is gone. Pending
+  jobs poll with the free ownership proof. When the gateway refuses the proof,
+  the job is polled with payment signatures:
+  - at most 6 per job, spaced at least budget/6 apart, with the proof retried
+    in between;
+  - re-signed when older than 35s or after a refusal, because the gateway
+    verifies every paid poll and rejects a stale or already-settled
+    transaction;
+  - never charged on music and image, which settled at submit.
+
+  Proof timestamps follow the gateway's `Date` header when the local clock is
+  off by a minute or more. Once the cap is spent the job is polled with the
+  proof until the deadline. Video's completion payment keeps its own bounds:
+  at most 3 re-signs if it is refused and 5 after a held settlement. Every
+  signature is pinned to the submit's amount, recipient and fee payer. Every
+  give-up names the job id, the poll URL and how to collect the job by hand.
+- **An invalid `BLOCKRUN_BUDGET_LIMIT` fails closed — check yours.** A value
+  that is not a positive USD amount used to mean "unlimited". **It now blocks
+  every paid call until it is fixed and the server is restarted.** That
+  includes `BLOCKRUN_BUDGET_LIMIT=unlimited`, `0`, `-1`, `5,00` and `5 USD`.
+  The refusal names the value, and free calls still run. To run without a
+  cap, leave the variable unset or blank.
+- **An unpriceable estimate is refused**, not booked as a free call.
+- **Free chat never pays.** An explicit free model and `mode:"free"` now send
+  an unpaid request on the wallet rails and refuse any 402, so a gateway that
+  starts charging a free id gets a refusal instead of a payment. A 502 or 503
+  is retried once after a second, as before, and the request carries the
+  MCP's `blockrun-mcp/<version>` User-Agent.
+
 ## 0.56.5
 
 ### Changed — Gemini 2.5 retires; 3.5 Flash-Lite takes its tier slots

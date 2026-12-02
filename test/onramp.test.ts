@@ -42,14 +42,22 @@ mock.module("../src/utils/wallet.js", {
 // client refuses to sign anything else.
 let quotedAmount: unknown = "0";
 let signCalls = 0;
+// Overrides for the 402's other terms, and what reached the signer.
+let termsOverride: Record<string, unknown> = {};
+let signedWith: Array<{ network: unknown; options: Record<string, unknown> }> = [];
 mock.module("@blockrun/llm", {
   namedExports: {
-    createPaymentPayload: async () => { signCalls++; return "0xpaymentpayloadmock"; },
+    createPaymentPayload: async (...args: unknown[]) => {
+      signCalls++;
+      signedWith.push({ network: args[4], options: args[5] as Record<string, unknown> });
+      return "0xpaymentpayloadmock";
+    },
     parsePaymentRequired: () => ({}),
     extractPaymentDetails: () => ({
       amount: quotedAmount, recipient: "0x0000000000000000000000000000000000000001",
       network: "eip155:8453", resource: { url: "https://blockrun.ai/api/v1/onramp/token" },
-      maxTimeoutSeconds: 300, extra: {},
+      maxTimeoutSeconds: 300, extra: {}, asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      ...termsOverride,
     }),
   },
 });
@@ -126,4 +134,33 @@ test("launchTopUp mints on Base and opens the Coinbase page", async () => {
   assert.equal(r.url, COINBASE_URL);
   assert.equal(openCalls[0], COINBASE_URL);
   assert.match(r.note, /pay\.coinbase\.com/);
+});
+
+// A free authorization is still an authorization. It is signed for Base
+// mainnet — the only chain Coinbase Onramp funds — with a bounded lifetime,
+// or not at all.
+for (const [label, override, says] of [
+  ["Base Sepolia", { network: "eip155:84532" }, /Expected a Base payment quote/],
+  ["Arc", { network: "eip155:5042" }, /Expected a Base payment quote/],
+  ["a 2h lifetime", { maxTimeoutSeconds: 7200 }, /authorization valid for 7200 seconds/],
+  ["a zero lifetime", { maxTimeoutSeconds: 0 }, /authorization valid for 0 seconds/],
+] as const) {
+  test(`a $0 onramp 402 with ${label} is refused before anything is signed`, async () => {
+    fetchCall = 0; signCalls = 0; termsOverride = override;
+    try {
+      await assert.rejects(() => mintOnrampUrl(ADDRESS), says);
+      assert.equal(signCalls, 0);
+      assert.equal(fetchCall, 1, "no signed POST");
+    } finally {
+      termsOverride = {};
+    }
+  });
+}
+
+test("the onramp authorization is signed for eip155:8453 with the 402's asset", async () => {
+  fetchCall = 0; signedWith = [];
+  await mintOnrampUrl(ADDRESS);
+  assert.equal(signedWith[0].network, "eip155:8453");
+  assert.equal(signedWith[0].options.asset, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+  assert.equal(signedWith[0].options.maxTimeoutSeconds, 300);
 });

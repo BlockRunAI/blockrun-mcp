@@ -42,6 +42,34 @@
 // id" 400 on video, "Job not found" 404 on audio/image), or a 402 that is not
 // the video completion challenge, switches the job ONCE to the payment-signed
 // polling below, which every gateway revision still accepts.
+//
+// How many payments the polls may sign. A signed SPL transfer is settleable
+// by whoever holds it until its blockhash expires, so every signature is
+// exposure. Until 0.56.6 the payment-signed polling re-signed one every 20s
+// for the whole 15-minute budget, about 45 per job. Now there are two kinds:
+//
+//   delivery signatures   while the job is pending and the proof is refused
+//                         (or there is no proof signer). The gateway VERIFIES
+//                         the payment on every paid poll — it simulates the
+//                         transaction, so the submit's own, already-landed
+//                         transfer is rejected, and any signature older than
+//                         its blockhash (~60-90s) is too. On a settled-at-
+//                         submit route (music, image) it verifies and never
+//                         charges; on video a pending poll is verified only.
+//                         So: paid polls are spaced at least budget/cap apart,
+//                         each carries a signature no older than
+//                         SOLANA_ASYNC_SIGNATURE_MAX_AGE_MS (re-signed when
+//                         older, after a refusal, and — on a settled route —
+//                         never the submit's own), and free proof polls are
+//                         retried in between. At most maxDeliverySignatures per
+//                         job; once spent, free proofs until the deadline.
+//   completion signatures video only: the completion challenge, then at most
+//                         maxReactiveResigns when its settle is refused and
+//                         maxHeldResigns after a held settlement. Unchanged.
+//
+// Every one is pinned to the submit's amount, recipient and fee payer. Every
+// give-up names the job id, the poll URL and how to collect the job by hand,
+// because the job is paid for (or payable) and re-running the tool is not.
 import {
   SolanaLLMClient,
   PaymentError,
@@ -59,6 +87,7 @@ import { resolveSolanaKey } from "./wallet.js";
 import { amountToUsd } from "./budget.js";
 import { BilledJobError, retryAfterMs } from "./api-key-call.js";
 import { createPollSigner, pollRouteFor, type PollSigner } from "./poll-ownership.js";
+import { assertRailNetwork, assertSolanaUsdc, authorizationSeconds, quotedMaxTimeoutSeconds } from "./payment-terms.js";
 
 const QUOTE_TIMEOUT_MS = 15_000;
 
@@ -66,18 +95,15 @@ const QUOTE_TIMEOUT_MS = 15_000;
 // Base video loop there is no EIP-3009 validBefore to stay inside: the signed
 // SPL transaction carries a recent blockhash that the cluster honours for
 // ~60s of block time, and the gateway settles on the poll that observes
-// "completed" — with the signature it RECEIVES on that poll. What has to stay
-// fresh is therefore the signature's age at send time, which is at most
-//
-//   RESIGN_INTERVAL + POLL_INTERVAL (sleep) + one RPC round-trip
-//
-// The SDK fetches the blockhash at `finalized` commitment (already ~13s old)
-// and caches it for 10s, so a 45s interval routinely presented a 70s+
-// signature and turned the bounded reactive path into the normal path. 20s
-// keeps the worst case near 40s. The poll GET itself is capped at the Solana
-// poll route's own maxDuration (60s) rather than Base's 90s: a stalled poll
-// is the one place the signature ages without a re-sign, and the gateway
-// can't answer past 60s anyway. Submit gets Base's 30s — the VIDEO gateway
+// "completed" — with the signature it RECEIVES on that poll. The completion
+// payment is signed from the completion challenge and sent at once, so it is
+// fresh when it arrives; a signature that went stale anyway is refused by the
+// gateway and takes the bounded reactive re-sign. (A proactive re-sign every
+// 20s used to keep payment-signed polls fresh; it signed a settleable
+// transfer per 20s for the whole budget and is gone — see the module comment.)
+// The poll GET itself is capped at the Solana poll route's own maxDuration
+// (60s) rather than Base's 90s: the gateway can't answer past 60s anyway.
+// Submit gets Base's 30s — the VIDEO gateway
 // verifies and enqueues in 3-20s, and a 300s hold here was silently adding
 // five minutes to the "15 min hard cap" the tool description promises. It is
 // a default, not a rule: a route that holds the paid POST inline settles at
@@ -88,11 +114,30 @@ export const SOLANA_ASYNC_DEFAULT_BUDGET_MS = 900_000;
 export const SOLANA_ASYNC_POLL_INTERVAL_MS = 5_000;
 export const SOLANA_ASYNC_SUBMIT_TIMEOUT_MS = 30_000;
 export const SOLANA_ASYNC_POLL_TIMEOUT_MS = 60_000;
-export const SOLANA_ASYNC_RESIGN_INTERVAL_MS = 20_000;
-// A failed proactive re-sign (RPC blip) waits this long before trying again
-// instead of re-deriving the key and hitting the RPC on every 5s iteration.
-export const SOLANA_ASYNC_RESIGN_RETRY_MS = 10_000;
 export const SOLANA_ASYNC_MAX_REACTIVE_RESIGNS = 3;
+// Re-signs after a held settlement (isSettleHeld). The gateway holds a timed-out
+// settle for up to ~90s (Retry-After: 90) before it resolves on chain, so five
+// cover ~7.5 minutes of holds — far past any documented one — and still bound
+// the signatures where only the deadline did.
+export const SOLANA_ASYNC_MAX_HELD_RESIGNS = 5;
+// Fresh signatures one job may spend on pending delivery polls (module
+// comment). Six spaced across the budget covers it whole: music's 240s at one
+// paid poll per 40s, image's 300s per 50s, video's 900s per 150s — each poll
+// carrying a signature well inside a blockhash's ~60-90s life. And it bounds
+// the exposure: were a gateway to settle every delivery signature it was
+// handed, the worst case is six quotes, not one per 20s for fifteen minutes.
+export const SOLANA_ASYNC_MAX_DELIVERY_SIGNATURES = 6;
+// Re-sign a delivery signature older than this before sending it. The SDK
+// reads the blockhash at `finalized` (~13s old) and caches it 10s, so 35s
+// here keeps the blockhash under ~60s when the gateway simulates it.
+export const SOLANA_ASYNC_SIGNATURE_MAX_AGE_MS = 35_000;
+// A refusal of a signature younger than this is not staleness; the next paid
+// poll waits its spacing instead of re-signing on the spot.
+export const SOLANA_ASYNC_FRESH_SIGNATURE_GRACE_MS = 10_000;
+// The proof's timestamp must be within ±300s of the gateway's clock. A local
+// clock off by more than this is corrected from the gateway's Date header —
+// for the proof timestamp only; nothing in a payment is clock-corrected.
+export const SOLANA_ASYNC_CLOCK_SKEW_IGNORE_MS = 60_000;
 
 // Settle-failure reasons the Solana gateway itself treats as permanent for the
 // presented authorization (together they mirror PERMANENT_ERRORS in the
@@ -277,10 +322,14 @@ export interface SolanaPaidAsyncPostOptions extends PaidRequestHooks {
   tool?: string;
   /** Timeout for each poll GET (always clamped to the remaining budget). Defaults to SOLANA_ASYNC_POLL_TIMEOUT_MS. */
   pollTimeoutMs?: number;
-  /** Re-sign the SVM transaction (fresh blockhash) this often. Defaults to SOLANA_ASYNC_RESIGN_INTERVAL_MS. */
-  resignIntervalMs?: number;
   /** Maximum reactive re-signs after a completed poll rejects a stale signature. Defaults to SOLANA_ASYNC_MAX_REACTIVE_RESIGNS. */
   maxReactiveResigns?: number;
+  /** Maximum re-signs after the gateway holds a settlement (outcome unknown). Defaults to SOLANA_ASYNC_MAX_HELD_RESIGNS. */
+  maxHeldResigns?: number;
+  /** Fresh signatures for pending delivery polls, per job. Defaults to SOLANA_ASYNC_MAX_DELIVERY_SIGNATURES. */
+  maxDeliverySignatures?: number;
+  /** Minimum gap between paid delivery polls. Defaults to max(pollIntervalMs, pollBudgetMs / maxDeliverySignatures). */
+  paidPollSpacingMs?: number;
   /**
    * Poll with the wallet's x-poll-* ownership proof (utils/poll-ownership.ts)
    * instead of a payment signature, on the poll routes that accept it.
@@ -301,6 +350,8 @@ type SolanaPaymentContext = {
   paymentRequired: ReturnType<typeof parsePaymentRequired>;
   details: ReturnType<typeof extractPaymentDetails>;
   paidUsd: number | null;
+  /** The validated lifetime to sign (utils/payment-terms.ts). */
+  maxTimeoutSeconds: number;
 };
 
 /** `preReadBody`: the body, when the caller already consumed it (a Response body reads once). */
@@ -324,12 +375,14 @@ async function readPaymentRequired(response: Response, preReadBody?: Record<stri
 function parseSolanaChallenge(paymentHeader: string): SolanaPaymentContext {
   const paymentRequired = parsePaymentRequired(paymentHeader);
   const details = extractPaymentDetails(paymentRequired, SOLANA_NETWORK);
-  if (!details.network?.startsWith("solana:")) {
-    throw new Error(`Expected a Solana payment quote, got network: ${details.network}. The endpoint may not support Solana settlement yet. No charge was made.`);
-  }
+  // Solana MAINNET exactly — a "solana:" prefix also matched devnet and
+  // testnet, whose signatures this wallet never meant to give.
+  assertRailNetwork(details.network, "solana");
+  assertSolanaUsdc(details.asset);
+  const maxTimeoutSeconds = authorizationSeconds(quotedMaxTimeoutSeconds(paymentRequired, details));
   const feePayer = (details.extra as { feePayer?: string } | undefined)?.feePayer;
   if (!feePayer) throw new Error("Missing feePayer in the 402 quote's extra field. No charge was made.");
-  return { paymentRequired, details, paidUsd: amountToUsd(details.amount) };
+  return { paymentRequired, details, paidUsd: amountToUsd(details.amount), maxTimeoutSeconds };
 }
 
 async function signSolanaChallenge(
@@ -356,7 +409,7 @@ async function signSolanaChallenge(
     {
       resourceUrl,
       resourceDescription: details.resource?.description || "BlockRun Solana API call",
-      maxTimeoutSeconds: details.maxTimeoutSeconds || 300,
+      maxTimeoutSeconds: context.maxTimeoutSeconds,
       extra: details.extra as Record<string, unknown>,
       ...(extensions ? { extensions } : {}),
     },
@@ -450,10 +503,9 @@ export async function solanaPaidPost(
 }
 
 /**
- * Solana x402 flow for payment-on-completion media endpoints such as video.
- * The paid POST is issued exactly once. Only idempotent poll GETs are retried;
- * their SVM transaction is periodically re-signed with a fresh blockhash
- * because one expires long before a slow Seedance 2.5 job can finish. The
+ * Solana x402 flow for the async media endpoints (video, music, image).
+ * The paid POST is issued exactly once. Only idempotent poll GETs are retried,
+ * and the number of payments they may sign is bounded (module comment). The
  * authorized amount, recipient and fee payer stay pinned to the original 402.
  *
  * Money-path invariants (each has a test in test/solana-402-async.test.ts):
@@ -476,8 +528,20 @@ export async function solanaPaidAsyncPost(
   const submitTimeoutMs = opts.submitTimeoutMs ?? SOLANA_ASYNC_SUBMIT_TIMEOUT_MS;
   const submitMaySettle = opts.submitMaySettle ?? true;
   const pollTimeoutMs = opts.pollTimeoutMs ?? SOLANA_ASYNC_POLL_TIMEOUT_MS;
-  const resignIntervalMs = opts.resignIntervalMs ?? SOLANA_ASYNC_RESIGN_INTERVAL_MS;
   const maxReactiveResigns = opts.maxReactiveResigns ?? SOLANA_ASYNC_MAX_REACTIVE_RESIGNS;
+  const maxHeldResigns = opts.maxHeldResigns ?? SOLANA_ASYNC_MAX_HELD_RESIGNS;
+  const maxDeliverySignatures = opts.maxDeliverySignatures ?? SOLANA_ASYNC_MAX_DELIVERY_SIGNATURES;
+  const paidPollSpacingMs = opts.paidPollSpacingMs ??
+    Math.max(pollIntervalMs, Math.floor(pollBudgetMs / Math.max(1, maxDeliverySignatures)));
+  // Gateway clock minus ours, when it is off by enough to break the proof.
+  let clockOffsetMs = 0;
+  const observeClock = (resp: Response) => {
+    const raw = resp.headers?.get?.("date");
+    const gatewayMs = raw ? Date.parse(raw) : NaN;
+    if (!Number.isFinite(gatewayMs)) return;
+    const offset = gatewayMs - Date.now();
+    clockOffsetMs = Math.abs(offset) >= SOLANA_ASYNC_CLOCK_SKEW_IGNORE_MS ? offset : 0;
+  };
   const what = opts.what ?? "Video generation";
   const tool = opts.tool ?? "blockrun_video";
   const deadline = startedAt + pollBudgetMs;
@@ -491,6 +555,7 @@ export async function solanaPaidAsyncPost(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   }, pollTimeoutFor(deadline, Date.now(), QUOTE_TIMEOUT_MS) || QUOTE_TIMEOUT_MS);
+  observeClock(quoteResp);
   if (quoteResp.status !== 402) {
     // Same as solanaPaidPost and the Base video path: a paid route that does
     // not quote is a fault, not a free render. Returning the body as a
@@ -509,10 +574,13 @@ export async function solanaPaidAsyncPost(
   }
   opts.onQuote?.(original.paidUsd, original.details);
 
-  // Stamp BEFORE signing: the blockhash is fetched inside the sign call, and a
-  // slow submit afterwards must not make the tracked age lag the real one.
-  let nextResignAt = Date.now() + resignIntervalMs;
   let paymentPayload = await signSolanaChallenge(original, url, privateKey);
+  // When the signature in use was signed. Delivery polls re-sign past
+  // SOLANA_ASYNC_SIGNATURE_MAX_AGE_MS: the gateway simulates the transaction.
+  let paymentSignedAt = Date.now();
+  // What the submit carried. On a settled-at-submit route it has landed, so
+  // the gateway's verification rejects it: no poll ever reuses it there.
+  const submitPayload = paymentPayload;
 
   const submitTimeout = pollTimeoutFor(deadline, Date.now(), submitTimeoutMs);
   if (submitTimeout === 0) {
@@ -524,6 +592,7 @@ export async function solanaPaidAsyncPost(
     headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": paymentPayload },
     body: JSON.stringify(body),
   }, submitTimeout);
+  observeClock(submitResp);
   // An EDGE status is not the origin's verdict: 502/504 (and 408/52x) mean a proxy
   // answered for an origin that may still be running — and on a route that
   // settles at submit, the origin may already have settled it. Leaving the
@@ -587,7 +656,18 @@ export async function solanaPaidAsyncPost(
   // The gateway keeps a finished job claimable for ~48h; every message that
   // gives up on one must say so, because re-running the tool submits (and
   // pays for) a brand-new job.
-  const reclaimNote = `The finished job stays claimable on the gateway for ~48h${jobId ? ` (job ${jobId})` : ""}; re-running ${tool} would start and charge a new job.`;
+  // The poll URL rides along — it is the handle that collects the job; the id
+  // alone cannot be polled — and so do the exact steps to collect it by hand.
+  const noteRoute = pollRouteFor(pollUrl);
+  const resumeSteps =
+    `To collect it, GET ${pollUrl.toString()} from this same wallet` +
+    (noteRoute
+      ? ` with the x-poll-wallet, x-poll-timestamp and x-poll-signature headers (ed25519 signature over "blockrun-poll:v1:${noteRoute.kind}:${noteRoute.jobId}:<unix seconds>")`
+      : "") +
+    (settledAtSubmit
+      ? `, or with a freshly signed x-payment from the same wallet, which the gateway verifies and does not charge again.`
+      : `; the finished job answers 402 for its one payment, signed by the same wallet.`);
+  const reclaimNote = `The finished job stays claimable on the gateway for ~48h${jobId ? ` (job ${jobId})` : ""} at ${pollUrl.toString()}. ${resumeSteps} Do not start over: re-running ${tool} would start and charge a new job.`;
   const settledNote = `The gateway settled the payment at submit (payment_status settled_optimistic), so the charge stands${jobId ? ` (job ${jobId})` : ""}.`;
   // Every give-up after the submit goes through here so the two models cannot
   // drift apart: on a settled-at-submit route the money is gone whatever the
@@ -607,6 +687,19 @@ export async function solanaPaidAsyncPost(
         : new Error(`${core} ${uncharged} ${reclaimNote}`);
 
   let resignsLeft = maxReactiveResigns;
+  let heldResignsLeft = maxHeldResigns;
+  // Set by a held settlement: the next paid poll carries a freshly signed
+  // payment (pinned to the submit's terms), since the held one is ~90s old.
+  let resignBeforeNextPaidPoll = false;
+  // Pending-phase delivery polls (module comment).
+  let deliverySignaturesLeft = maxDeliverySignatures;
+  let deliveryExhausted = false;
+  let nextPaidPollAt = 0;
+  // The signature in use was refused: the next delivery poll re-signs.
+  let deliveryResign = false;
+  // Video's finished job is being paid for: from here every poll is paid and
+  // the existing pinned completion handling (reactive, held) owns the 402s.
+  let completionPhase = false;
   let lastStatus = typeof submitData.status === "string" ? submitData.status : "queued";
   let lastSettleReason: string | undefined;
   // True between a paid poll leaving and its answer arriving. Read at the
@@ -631,6 +724,8 @@ export async function solanaPaidAsyncPost(
       console.error(`[blockrun] ${what}: could not build the poll ownership proof (${err instanceof Error ? err.message : String(err)}); polling with payment signatures instead.`);
     }
   }
+  // False once the gateway refused the proof: from then on the job is polled
+  // with delivery signatures, and the proof is retried between them.
   let ownershipPolling = pollSigner !== null;
   // Send the next poll without the interval sleep: the completion payment and
   // the first payment-signed poll after a fallback answer a response that
@@ -640,12 +735,25 @@ export async function solanaPaidAsyncPost(
   // (a held settle); otherwise the poll interval.
   let nextWaitMs: number | undefined;
   const fallBackToPaidPolling = (why: string) => {
+    if (!ownershipPolling) return; // logged once; the proof is retried between paid polls
     ownershipPolling = false;
     pollNow = true;
-    // The submit's signature is as old as the job by now: re-sign first.
-    nextResignAt = 0;
+    // The signature in hand is as old as the job (and on a settled route, has
+    // landed): the first delivery poll signs a fresh one.
+    deliveryResign = true;
+    nextPaidPollAt = 0;
     // stderr is the MCP log channel; only the job id and the reason, never key material.
-    console.error(`[blockrun] ${what}: ${why}; polling job ${pollRoute?.jobId ?? jobId ?? "?"} with payment signatures instead.`);
+    console.error(`[blockrun] ${what}: ${why}; polling job ${pollRoute?.jobId ?? jobId ?? "?"} with payment signatures instead (at most ${maxDeliverySignatures}, spaced ${Math.round(paidPollSpacingMs / 1000)}s apart, retrying the proof in between).`);
+  };
+
+  /** Stop before the deadline: same honesty about outstanding payments as the deadline itself. */
+  const stopPolling = (core: string): Error => {
+    if (settledAtSubmit || settleOutcomeUnknown) return giveUp(core, "");
+    return new Error(
+      paidPollInFlight
+        ? `${core} No settlement receipt was observed by this client, but a poll carrying the payment signature was still in flight and can settle server-side, so check the wallet's recent transactions before retrying. ${reclaimNote}`
+        : `${core} The last poll was answered and no request carrying the payment signature is outstanding, so no charge was made. ${reclaimNote}`,
+    );
   };
 
   // EVERY escape from here on goes through one classifier, not only the ones
@@ -680,24 +788,42 @@ export async function solanaPaidAsyncPost(
     pollNow = false;
     nextWaitMs = undefined;
 
-    if (ownershipPolling && pollSigner && pollRoute) {
+    // Which request this iteration sends. While the proof works, a proof poll.
+    // Once it is refused, a paid delivery poll when one is due and the cap
+    // allows, else the proof again. In the completion phase, always paid.
+    const proofAvailable = pollSigner !== null && pollRoute !== null;
+    const paidDue = !deliveryExhausted && Date.now() >= nextPaidPollAt;
+    const sendProof = proofAvailable && !completionPhase && (ownershipPolling || !paidDue);
+    if (!sendProof && !completionPhase && !paidDue) {
+      if (deliveryExhausted) {
+        // No proof to fall back on and no signatures left: waiting cannot help.
+        throw stopPolling(`${what} polling stopped after ${maxDeliverySignatures} delivery signatures, the cap for one job.`);
+      }
+      nextWaitMs = Math.max(1, nextPaidPollAt - Date.now());
+      continue;
+    }
+
+    if (sendProof && pollSigner && pollRoute) {
       const pollTimeout = pollTimeoutFor(deadline, Date.now(), pollTimeoutMs);
       if (pollTimeout === 0) break;
       let ownedResp: Response;
       try {
         // Carries no payment: nothing armed, nothing that can settle. Signed
         // fresh per poll — the timestamp is inside the signed message.
+        // The timestamp, and only the timestamp, follows the gateway's clock
+        // when ours is off by a minute or more (observeClock).
         ownedResp = await fetchWithTimeout(pollUrl.toString(), {
           method: "GET",
-          headers: pollSigner.headers(pollRoute.kind, pollRoute.jobId),
+          headers: pollSigner.headers(pollRoute.kind, pollRoute.jobId, Date.now() + clockOffsetMs),
         }, pollTimeout);
       } catch {
         continue;
       }
+      observeClock(ownedResp);
       const ownedData = await ownedResp.json().catch(() => null) as Record<string, unknown> | null;
 
       if (ownedResp.status === 402) {
-        if (pollRoute.kind === "video" && ownedData?.status === "completed") {
+        if (!settledAtSubmit && ownedData?.status === "completed") {
           // The video is ready and unpaid: this 402 is the challenge for the
           // ONE payment that settles it. Pinned to the submit's quote like
           // every re-sign — a finished job is no reason to pay more, or
@@ -721,18 +847,18 @@ export async function solanaPaidAsyncPost(
             throw giveUp("The completed job's payment challenge changed the payment amount, recipient or fee payer; refusing to authorize it.", "No charge was made.");
           }
           lastStatus = "completed";
-          const signedAt = Date.now();
           try {
             paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey);
+            paymentSignedAt = Date.now();
           } catch {
             // Nothing left the machine. The next proof poll gets the same
             // challenge; the deadline bounds the retries.
             continue;
           }
-          nextResignAt = signedAt + resignIntervalMs;
           // From here the job is on the payment-signed path below, which
           // settles it and handles every settle answer.
           ownershipPolling = false;
+          completionPhase = true;
           pollNow = true;
           continue;
         }
@@ -753,19 +879,45 @@ export async function solanaPaidAsyncPost(
       continue;
     }
 
-    // Proactively refresh only the transaction/blockhash. The authorized
-    // amount, recipient and fee payer remain pinned to the original 402.
-    if (Date.now() >= nextResignAt) {
-      const attemptedAt = Date.now();
+    // After a held settlement, one fresh signature for the next poll, pinned
+    // to the original 402. Counted where the hold is classified, below.
+    if (resignBeforeNextPaidPoll && completionPhase) {
+      resignBeforeNextPaidPoll = false;
       try {
         paymentPayload = await signSolanaChallenge(original, url, privateKey);
-        nextResignAt = attemptedAt + resignIntervalMs;
+        paymentSignedAt = Date.now();
       } catch {
-        // Best effort: keep polling with the previous signature, retry the
-        // refresh after a short back-off rather than on every iteration. A
-        // 402 below obtains a fresh challenge and reports a precise failure.
-        nextResignAt = Date.now() + SOLANA_ASYNC_RESIGN_RETRY_MS;
+        // Keep the previous signature; the gateway's answer to it decides.
       }
+    }
+
+    // A pending delivery poll: spaced, capped, never carrying a signature the
+    // gateway's verification is bound to reject (module comment).
+    if (!completionPhase) {
+      const stale =
+        deliveryResign ||
+        (settledAtSubmit && paymentPayload === submitPayload) ||
+        Date.now() - paymentSignedAt > SOLANA_ASYNC_SIGNATURE_MAX_AGE_MS;
+      if (stale) {
+        if (deliverySignaturesLeft <= 0) {
+          // Spent. Free proofs until the deadline (the loop head); without a
+          // proof signer there is nothing left to try.
+          deliveryExhausted = true;
+          continue;
+        }
+        try {
+          // Pinned like every re-sign: the submit's amount, recipient, fee payer.
+          paymentPayload = await signSolanaChallenge(original, url, privateKey);
+          paymentSignedAt = Date.now();
+          deliverySignaturesLeft--;
+          deliveryResign = false;
+        } catch {
+          // Nothing left the machine; try again at the next slot.
+          nextPaidPollAt = Date.now() + paidPollSpacingMs;
+          continue;
+        }
+      }
+      nextPaidPollAt = Date.now() + paidPollSpacingMs;
     }
 
     // Clamp to the budget that is actually left: checking the deadline only
@@ -781,7 +933,14 @@ export async function solanaPaidAsyncPost(
         method: "GET",
         headers: { "PAYMENT-SIGNATURE": paymentPayload },
       }, pollTimeout);
-    } catch {
+    } catch (pollErr) {
+      // A redirect refused with the payment attached (utils/http.ts) is an
+      // answer, and every retry would get it again: give up on it.
+      if ((pollErr as { name?: unknown } | null)?.name === "PaidRedirectError") {
+        paidPollInFlight = false;
+        opts.onPaidResponse?.();
+        throw pollErr;
+      }
       // Polling is idempotent and settlement has not been observed. A transient
       // disconnect is safe to retry inside the existing deadline. The in-flight
       // flag stays set (and the caller's tracker stays armed): the request
@@ -790,6 +949,7 @@ export async function solanaPaidAsyncPost(
     }
     paidPollInFlight = false;
     opts.onPaidResponse?.();
+    observeClock(pollResp);
 
     if (pollResp.status === 402) {
       // The gateway's settle-failure 402 carries PAYMENT-RESPONSE (the reason),
@@ -798,28 +958,47 @@ export async function solanaPaidAsyncPost(
       const thisReason = settleFailureReason(pollResp);
       lastSettleReason = thisReason ?? lastSettleReason;
       const refusalBody = await pollResp.json().catch(() => ({})) as Record<string, unknown>;
+      // A refused DELIVERY signature (pending phase). On a settled-at-submit
+      // route every 402 is that — the poll verifies, it never settles. On
+      // video it is the verification 402 (no PAYMENT-RESPONSE, not a hold);
+      // a settle reason or a hold means the job finished and this poll was
+      // its payment, which the completion handling below owns.
+      const settleActivity = thisReason !== undefined || isSettleHeld(thisReason, refusalBody);
+      if (!completionPhase && (settledAtSubmit || !settleActivity)) {
+        // Re-sign for the next delivery poll; at once if the refused one was
+        // old enough to be stale, else after the usual spacing.
+        deliveryResign = true;
+        if (Date.now() - paymentSignedAt > SOLANA_ASYNC_FRESH_SIGNATURE_GRACE_MS) {
+          nextPaidPollAt = 0;
+          pollNow = true;
+        }
+        continue;
+      }
+      completionPhase = true;
       // Classified on THIS answer's reason and body, never the remembered
       // reason: the route's "Payment verification failed" 402 carries no
       // PAYMENT-RESPONSE, and reading it as "still held" would re-sign a
       // transaction every poll interval for the whole budget instead of
       // taking the bounded re-sign path. Checked first: the body's error is
       // the authoritative class of the unknown-outcome answer.
-      if (!settledAtSubmit && isSettleHeld(thisReason, refusalBody)) {
+      if (isSettleHeld(thisReason, refusalBody)) {
         // Wait as told (the hold lasts up to ~90s), then poll again with a
         // fresh blockhash. Safe from a double charge: the gateway lets one
         // poll settle per job and checks on chain whether a held
         // authorization landed before it settles anything new (sol #398).
-        // Bounded by the deadline, not by the re-sign budget.
+        // Bounded by its own re-sign count as well as the deadline: each
+        // hold costs one signature, and the deadline alone allowed one per
+        // Retry-After for fifteen minutes.
         settleOutcomeUnknown = true;
+        if (heldResignsLeft <= 0) {
+          throw giveUp(`The gateway held the settlement of the finished job ${maxHeldResigns} times without resolving it.`, "");
+        }
+        heldResignsLeft--;
         nextWaitMs = retryAfterMs(pollResp) || undefined;
-        nextResignAt = 0;
+        resignBeforeNextPaidPoll = true;
         continue;
       }
       if (isFundingFailure(lastSettleReason)) {
-        // On a settled-at-submit route the poll never settles, so a funding
-        // reason there is the delivery signature being refused — the charge
-        // already stands. Everywhere else it is the wallet.
-        if (settledAtSubmit) throw giveUp(`The Solana gateway refused the delivery signature (reason: ${lastSettleReason}).`, "");
         throw new PaymentError(`Payment was rejected while settling the completed job (${lastSettleReason}). Check your Solana USDC balance. ${reclaimNote}`);
       }
       if (isInvalidAuthFailure(lastSettleReason)) {
@@ -859,8 +1038,8 @@ export async function solanaPaidAsyncPost(
       ) {
         throw giveUp("The refreshed poll challenge changed the payment amount, recipient or fee payer; refusing to re-authorize it.", "No charge was made.");
       }
-      nextResignAt = Date.now() + resignIntervalMs;
       paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey);
+      paymentSignedAt = Date.now();
       continue;
     }
 
@@ -875,7 +1054,8 @@ export async function solanaPaidAsyncPost(
   // that was answered "in_progress" cannot, because on this model settlement
   // needs a signed poll to observe "completed". An ownership-proof poll
   // carries no payment, so it is never the one in flight.
-  const deadlineCore = `${what} did not complete within ${Math.round(pollBudgetMs / 1000)}s (last status: ${lastStatus}).`;
+  const deadlineCore = `${what} did not complete within ${Math.round(pollBudgetMs / 1000)}s (last status: ${lastStatus}).` +
+    (deliverySignaturesLeft <= 0 ? ` All ${maxDeliverySignatures} delivery signatures for this job were spent; the rest of the budget polled with the free ownership proof.` : "");
   if (settledAtSubmit || settleOutcomeUnknown) throw giveUp(deadlineCore, "");
   throw new Error(
     paidPollInFlight

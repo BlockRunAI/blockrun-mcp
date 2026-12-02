@@ -14,6 +14,7 @@ import type { BudgetState } from "../types.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl, type PaymentChain } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
+import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { isBlockedFetchHostResolved } from "../utils/ssrf.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -935,7 +936,12 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const details = extractPaymentDetails(paymentRequired);
+        const evmRail = getChain() === "arc" ? "arc" : "base";
+        const details = extractPaymentDetails(paymentRequired, railNetwork(evmRail));
+        // Network = the active rail, lifetime within the 1h ceiling — refused
+        // unsigned otherwise (utils/payment-terms.ts). The catch formats it;
+        // nothing has been signed.
+        const terms = evmPaymentTerms(paymentRequired, details, evmRail, VIDEO_PAYMENT_AUTH_SECONDS);
         // Real on-chain price from the 402 challenge (token-priced upstream, so
         // 1080p/4K can far exceed the per-second table estimate). Book THIS, not
         // the estimate, so the budget cap reflects what was actually settled.
@@ -983,13 +989,16 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
           account.address,
           details.recipient,
           details.amount,
-          details.network || "eip155:8453",
+          terms.network,
           {
             resourceUrl: details.resource?.url || submitUrl,
             resourceDescription: details.resource?.description || "BlockRun Video Generation",
-            // Bump to 10 min so the signed authorization stays valid through the
-            // async polling window. Default (~5 min) is tight when upstream is slow.
-            maxTimeoutSeconds: Math.max(details.maxTimeoutSeconds || 0, VIDEO_PAYMENT_AUTH_SECONDS),
+            // At least 10 min so the signed authorization stays valid through the
+            // async polling window (default ~5 min is tight when upstream is
+            // slow); never above the 1h ceiling.
+            maxTimeoutSeconds: terms.maxTimeoutSeconds,
+            // The SDK refuses a 402 whose asset is not USDC on this network.
+            asset: details.asset,
             extra: details.extra,
           }
         );
@@ -1073,7 +1082,10 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
               method: "GET",
               headers: { "PAYMENT-SIGNATURE": paymentPayload },
             }, pollTimeoutMs), settledUsd);
-          } catch {
+          } catch (pollErr) {
+            // A redirect refused with the payment attached (utils/http.ts) is
+            // an answer, and every retry would get it again: surface it.
+            if ((pollErr as { name?: unknown } | null)?.name === "PaidRedirectError") throw pollErr;
             // Polling is idempotent and settlement has not been observed. A
             // transient disconnect is safe to retry inside the existing
             // deadline (the EIP-3009 nonce is single-use, so re-sending the

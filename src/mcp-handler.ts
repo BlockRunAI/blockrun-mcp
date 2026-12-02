@@ -4,7 +4,7 @@ import type { BudgetState } from "./types.js";
 import { getChain, getClient, getWalletInfo } from "./utils/wallet.js";
 import { loadModels, modelCacheKey, type ModelCache } from "./utils/model-cache.js";
 import { getAuthMode } from "./utils/auth.js";
-import { parseBudgetLimitEnv } from "./utils/budget.js";
+import { budgetFromEnv } from "./utils/budget.js";
 
 import { registerWalletTool } from "./tools/wallet.js";
 import { registerChatTool } from "./tools/chat.js";
@@ -49,25 +49,20 @@ export function initializeMcpServer(
   // process restarts, so an operator who wants a hard ceiling should set the env.
   const env = profileArgs?.env ?? process.env;
   const rawLimit = env.BLOCKRUN_BUDGET_LIMIT;
-  const limit = parseBudgetLimitEnv(rawLimit);
-  // parseBudgetLimitEnv maps anything that is not a finite positive number to
-  // null — and null here means UNLIMITED. That contract is shared with
-  // BLOCKRUN_CONFIRM_THRESHOLD and stays; what must not stay is the silence. An
-  // operator who wrote "5,00", "5 USD", "0" or "-3" believes the hard stop is
-  // on. Say so once, on stderr (the MCP stdio log channel — stdout is the
-  // protocol). Unset or blank is the default, not a misconfiguration.
-  if (rawLimit?.trim() && limit === null) {
+  // An operator who wrote "5,00", "5 USD", "0" or "-3" asked for a hard stop.
+  // That used to read as UNLIMITED plus a stderr warning — so on the clients
+  // with no spend dialog, where this env is the only guard, the server spent
+  // without a cap. It now fails CLOSED: every paid call is refused, with a
+  // reason that names the value, until the process restarts with a valid one
+  // (budgetFromEnv / checkBudget). Unset or blank stays the default, unlimited.
+  // The line goes to stderr (the MCP stdio log channel; stdout is the protocol).
+  const budget: BudgetState = budgetFromEnv(rawLimit);
+  if (budget.invalidLimitEnv !== undefined) {
     console.error(
-      `[BlockRun] BLOCKRUN_BUDGET_LIMIT="${rawLimit}" is not a positive USD amount — the spend cap is OFF (unlimited). ` +
-        `Write it as a plain number, e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50`,
+      `[BlockRun] BLOCKRUN_BUDGET_LIMIT="${rawLimit}" is not a positive USD amount — paid calls are REFUSED until it is fixed (free calls still run). ` +
+        `Write it as a plain number, e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50 (or unset it for no cap), and restart`,
     );
   }
-  const budget: BudgetState = {
-    limit,
-    spent: 0,
-    calls: 0,
-    agents: new Map(),
-  };
   const modelCache: ModelCache = { models: null };
 
   const { profile, tools } = resolveTools(profileArgs?.argv, profileArgs?.env);

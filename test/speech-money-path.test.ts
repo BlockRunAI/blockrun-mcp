@@ -72,7 +72,7 @@ class FakePaymentError extends Error { constructor(m: string) { super(m); this.n
 mock.module("@blockrun/llm", {
   namedExports: {
     PaymentError: FakePaymentError,
-    SOLANA_NETWORK: "solana:mainnet",
+    SOLANA_NETWORK: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     SolanaLLMClient: { SOLANA_API_URL: "https://sol.blockrun.ai/api" },
     createPaymentPayload: async () => { paymentsSigned++; return "0xpaymentpayloadmock"; },
     createSolanaPaymentPayload: async () => { paymentsSigned++; return "solana-payment-payload"; },
@@ -82,7 +82,7 @@ mock.module("@blockrun/llm", {
     extractPaymentDetails: () => ({
       amount: quotedAmount,
       recipient: rail === "solana" ? "Recipient111111111111111111111111111111111" : "0x0000000000000000000000000000000000000001",
-      network: rail === "solana" ? "solana:mainnet" : "eip155:8453",
+      network: rail === "solana" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : "eip155:8453",
       resource: { url: "https://blockrun.ai/api/v1/audio/speech", description: "ElevenLabs Flash v2.5 speech" },
       maxTimeoutSeconds: 300,
       extra: rail === "solana" ? { feePayer: "FeePayer1111111111111111111111111111111111" } : {},

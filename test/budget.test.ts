@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   amountToUsd,
+  budgetFromEnv,
   checkBudget,
   parseBudgetLimitEnv,
   recordActualSpend,
@@ -203,4 +204,55 @@ test("a non-finite estimate cannot disable the budget cap", () => {
     // the cap must still work afterwards
     assert.equal(checkBudget(b, undefined, 500).allowed, false, `cap died after ${String(poison)}`);
   }
+});
+
+// Coercing a non-finite estimate to 0 kept the ledger finite but let the call
+// through the gate as FREE — fail-open for exactly the call nobody could price.
+test("a non-finite estimate is refused at the gate, with nothing reserved", () => {
+  for (const poison of [NaN, Infinity, -Infinity, "0.5", null, {}, () => 1] as any[]) {
+    const b: BudgetState = { limit: null, spent: 0, calls: 0, agents: new Map() };
+    const check = checkBudget(b, undefined, poison);
+    assert.equal(check.allowed, false, `checkBudget(${String(poison)}) allowed an unpriceable call`);
+    assert.match(check.reason ?? "", /not a number.*No charge was made/);
+    const gate = reserveBudget(b, undefined, poison);
+    assert.equal(gate.allowed, false, `reserveBudget(${String(poison)}) allowed it`);
+    assert.equal(b.spent, 0);
+  }
+  // A finite zero is a real free call and still runs.
+  assert.equal(checkBudget({ limit: 1, spent: 1, calls: 0, agents: new Map() }, undefined, 0).allowed, true);
+});
+
+// An unreadable BLOCKRUN_BUDGET_LIMIT used to seed limit:null — unlimited.
+test("an invalid operator limit refuses every paid call and still lets a free one through", () => {
+  const b: BudgetState = { limit: null, spent: 0, calls: 0, agents: new Map(), invalidLimitEnv: "5,00" };
+  for (const usd of [0.000001, 0.01, 5]) {
+    const check = checkBudget(b, undefined, usd);
+    assert.equal(check.allowed, false, `a $${usd} call ran under an unreadable cap`);
+    assert.match(check.reason ?? "", /BLOCKRUN_BUDGET_LIMIT="5,00" is not a valid USD amount/);
+    assert.match(check.reason ?? "", /No charge was made/);
+    assert.equal(reserveBudget(b, "agent-1", usd).allowed, false);
+  }
+  assert.equal(checkBudget(b, undefined, 0).allowed, true, "free calls run");
+  // Even a session limit set afterwards does not lift it: only a restart does.
+  b.limit = 100;
+  assert.equal(checkBudget(b, undefined, 0.01).allowed, false);
+});
+
+// The values an operator is most likely to write meaning "no cap" are exactly
+// the ones that now stop paid calls; only unset or blank means unlimited.
+test("BLOCKRUN_BUDGET_LIMIT=unlimited or 0 blocks paid calls; unset or blank is unlimited", () => {
+  for (const raw of ["unlimited", "0", "none", "-1"]) {
+    const b = budgetFromEnv(raw);
+    assert.equal(b.limit, null);
+    assert.equal(b.invalidLimitEnv, raw);
+    const check = checkBudget(b, undefined, 0.01);
+    assert.equal(check.allowed, false, raw);
+    assert.match(check.reason ?? "", /unset it to run without a cap/);
+  }
+  for (const raw of [undefined, "", "   "]) {
+    const b = budgetFromEnv(raw);
+    assert.equal(b.invalidLimitEnv, undefined);
+    assert.equal(checkBudget(b, undefined, 1000).allowed, true, String(raw));
+  }
+  assert.equal(budgetFromEnv("$2.50").limit, 2.5);
 });

@@ -85,7 +85,7 @@ class FakePaymentError extends Error { constructor(m: string) { super(m); this.n
 mock.module("@blockrun/llm", {
   namedExports: {
     PaymentError: FakePaymentError,
-    SOLANA_NETWORK: "solana:mainnet",
+    SOLANA_NETWORK: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     SolanaLLMClient: { SOLANA_API_URL: "https://sol.blockrun.ai/api" },
     createPaymentPayload: async () => { paymentsSigned++; return "0xpaymentpayloadmock"; },
     createSolanaPaymentPayload: async () => { paymentsSigned++; return "solana-payment-payload"; },
@@ -96,7 +96,7 @@ mock.module("@blockrun/llm", {
     extractPaymentDetails: () => ({
       amount: "12000",
       recipient: chain === "solana" ? "Recipient111111111111111111111111111111111" : "0x0000000000000000000000000000000000000001",
-      network: chain === "solana" ? "solana:mainnet" : "eip155:8453",
+      network: chain === "solana" ? "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" : "eip155:8453",
       resource: { url: "https://blockrun.ai/api/v1/portrait/enroll", description: "BlockRun Virtual Portrait enrollment" },
       maxTimeoutSeconds: 120,
       extra: chain === "solana" ? { feePayer: "FeePayer1111111111111111111111111111111111" } : {},

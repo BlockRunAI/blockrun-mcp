@@ -14,6 +14,7 @@ import type { BudgetState } from "../types.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
+import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -280,7 +281,11 @@ Returns a permanent BlockRun-hosted URL.`,
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const details = extractPaymentDetails(paymentRequired);
+        const rail = getChain() === "arc" ? "arc" : "base";
+        const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
+        // Network = the active rail, lifetime within the ceiling — refused
+        // unsigned otherwise (utils/payment-terms.ts).
+        const terms = evmPaymentTerms(paymentRequired, details, rail, MUSIC_PAYMENT_AUTH_SECONDS);
         quotedUsd = amountToUsd(details.amount);
 
         // WHAT was quoted, before how much. 0.49.0 added this to video (both
@@ -308,16 +313,18 @@ Returns a permanent BlockRun-hosted URL.`,
           account.address,
           details.recipient,
           details.amount,
-          details.network || "eip155:8453",
+          terms.network,
           {
             resourceUrl: details.resource?.url || url,
             resourceDescription: details.resource?.description || "BlockRun Music Generation",
-            // Bump to 10 min so the signed authorization stays valid through the
+            // At least 10 min so the signed authorization stays valid through the
             // whole submit (≤95s) + poll (≤240s, plus per-poll fetch) window.
             // The gateway's default (300s) expires before a slow MiniMax track
             // completes, so settlement fails for a track that actually generated
-            // (mirrors blockrun_video's fix).
-            maxTimeoutSeconds: Math.max(details.maxTimeoutSeconds || 0, MUSIC_PAYMENT_AUTH_SECONDS),
+            // (mirrors blockrun_video's fix). Never above the 1h ceiling.
+            maxTimeoutSeconds: terms.maxTimeoutSeconds,
+            // The SDK refuses a 402 whose asset is not USDC on this network.
+            asset: details.asset,
             extra: details.extra,
           }
         );
@@ -361,8 +368,11 @@ Returns a permanent BlockRun-hosted URL.`,
           // = no charge.
           const submitData = await submitResp.json() as { id?: string; poll_url?: string; status?: string };
           if (!submitData.poll_url) throw new Error(`Async submit missing poll_url: ${JSON.stringify(submitData)}`);
-          // resolveGatewayUrl, not concatenation: it pins the poll to the same
-          // origin that took the payment and refuses a cross-origin redirect.
+          // resolveGatewayUrl, not concatenation: it pins the poll URL to the
+          // origin that took the payment, and refuses a poll_url that names a
+          // different one. It does not see redirects — fetchWithTimeout
+          // (utils/http.ts) is what refuses a cross-origin redirect on any
+          // request carrying the payment header.
           const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url);
           jobId = submitData.id;
 
@@ -395,7 +405,10 @@ Returns a permanent BlockRun-hosted URL.`,
                 method: "GET",
                 headers: { "PAYMENT-SIGNATURE": paymentPayload },
               }, pollTimeoutMs), quotedUsd);
-            } catch {
+            } catch (pollErr) {
+              // A redirect refused with the payment attached (utils/http.ts) is
+              // an answer, and every retry would get it again: surface it.
+              if ((pollErr as { name?: unknown } | null)?.name === "PaidRedirectError") throw pollErr;
               // Polling is idempotent and settlement has not been observed. A
               // transient disconnect is safe to retry inside the existing
               // deadline (the EIP-3009 nonce is single-use, so re-sending the

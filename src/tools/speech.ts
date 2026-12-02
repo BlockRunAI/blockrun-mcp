@@ -24,6 +24,7 @@ import type { BudgetState } from "../types.js";
 import { getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
 import { apiAuthHeaders, isApiKeyMode } from "../utils/auth.js";
 import { apiKeyPost } from "../utils/api-key-call.js";
+import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { RawCallSettledError } from "../utils/settled-error.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -321,7 +322,11 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const details = extractPaymentDetails(paymentRequired);
+        const rail = getChain() === "arc" ? "arc" : "base";
+        const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
+        // Network = the active rail, lifetime within the 1h ceiling — refused
+        // unsigned otherwise (utils/payment-terms.ts).
+        const terms = evmPaymentTerms(paymentRequired, details, rail);
         // Prefer the exact 402-quoted price (handles sound-effect duration and any
         // server-side price change) over the local estimate for billing + display.
         billedUsd = amountToUsd(details.amount) ?? cost;
@@ -349,11 +354,13 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           account.address,
           details.recipient,
           details.amount,
-          details.network || "eip155:8453",
+          terms.network,
           {
             resourceUrl: details.resource?.url || endpoint,
             resourceDescription: details.resource?.description || "BlockRun Speech",
-            maxTimeoutSeconds: details.maxTimeoutSeconds || 300,
+            maxTimeoutSeconds: terms.maxTimeoutSeconds,
+            // The SDK refuses a 402 whose asset is not USDC on this network.
+            asset: details.asset,
             extra: details.extra,
           }
         );
