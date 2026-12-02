@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.57.0
+
 ### Fixed — the SDK can no longer sign more than a call is allowed to spend
 
 Reported in an outside threat model (source review).
