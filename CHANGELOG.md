@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+### Fixed — a job the gateway already billed is always booked, and a call pays on the rail it was priced on
+
+Found in a post-release review of 0.58.0.
+
+- **Account rail: an accepted job with an unusable `poll_url` is now booked as
+  billed.** The account rail bills an async video, music or image job when
+  the gateway answers 202. The `poll_url` was then validated before anything
+  classified the failure as billed. A `poll_url` on another origin, or one that
+  was not a URL, threw a plain error. The tool released the reservation and
+  booked nothing, and a retry billed a second job. Now every failure after the
+  acceptance is billed: the submit's cost header is booked (the estimate if
+  the header is absent), the job is named, and the error never says to try
+  again.
+- **Solana: a settled-at-submit job with an unusable `poll_url` is now booked
+  as billed.** The Solana async helper validated the `poll_url` before reading
+  the settlement status. On a route that settles at submit (music), a 202
+  marked `settled_optimistic` with a missing, unreadable or off-gateway
+  `poll_url` had already moved USDC, but the tool said "No charge was made"
+  and booked nothing. The settlement status is now read first. In that case
+  the error states that the charge stands and names the job. A
+  payment-on-completion submit (video) still refuses plainly, because nothing
+  has settled.
+- **A call now uses one rail from start to finish.** Image, video, music and
+  speech priced the call on the rail active at their preflight, then re-read
+  the live rail after the confirm dialog (and, for image, after loading the
+  source images). A concurrent `blockrun_wallet action:"chain"` in that window
+  made a call reserve and confirm the Base price, then sign Arc's quote, which
+  is 5% higher on media, and book the Base estimate. Each call now reads its
+  rail once:
+  - Image builds its client for that rail.
+  - Video, music and speech check the live rail right before signing. If it
+    moved, they refuse with nothing signed and release the reservation; the
+    pin added in 0.58.0 is taken from the same read.
+  - Search, whose Arc price differs, builds its client for the rail it was
+    priced on.
+
 ## 0.58.0
 
 ### Changed — @blockrun/llm 4.6.2

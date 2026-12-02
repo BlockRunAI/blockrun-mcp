@@ -490,8 +490,15 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         };
       };
       try {
+        // The rail, read ONCE: the estimate, the confirm dialog, the payment
+        // (gateway, network, client) and the booking all use this value. The
+        // source images load and the dialog waits between here and the
+        // payment, and a concurrent chain switch in that window used to make
+        // the call reserve and confirm one rail's price and sign another's
+        // (Arc's media quote is 5% above Base's).
+        const callRail = activeRail();
         // The edit-mode refusals and the reserve, shared with blockrun_quote.
-        const pre = imagePreflight({ action, model, image, mask, size }, activeRail());
+        const pre = imagePreflight({ action, model, image, mask, size }, callRail);
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
@@ -567,12 +574,12 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // from a live-verified rate table, not read off a response, and has
           // always been labelled exact; the account rail flips this when its
           // cost header is present, Solana when its 402 amount parses.
-          let costIsEstimate = isApiKeyMode();
+          let costIsEstimate = callRail === "account";
           // isApiKeyMode() first: on the account rail getChain() can still say
           // "solana" (it is the default for a machine with no wallet), and this
           // branch would then look for a Solana key that a key-only user has
           // never had. getImageClient() below is already API-key aware.
-          if (isApiKeyMode()) {
+          if (callRail === "account") {
             // ---- Account rail: one POST, exact cost from the response. ----
             //
             // This used to go through getImageClient(), which parses the body
@@ -617,7 +624,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             costIsEstimate = r.paidUsd === null;
             book(r.paidUsd, estimatedCost);
             imageUrl = (r.data as { data?: Array<{ url?: string }> }).data?.[0]?.url;
-          } else if (getChain() === "solana") {
+          } else if (callRail === "solana") {
             // Solana: manual x402 against the sol.blockrun.ai gateway (the SDK's
             // ImageClient signs Base/EVM payments only). Record the ACTUAL cost
             // from the 402 quote — the Solana gateway prices carry a markup over
@@ -705,7 +712,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // and signs it, so without one a quote far above estimateCost was
             // paid and booked at observedUsd. Now it is refused unsigned
             // (SpendLimitError), like the Solana branch's assertQuoteNearEstimate.
-            const imageClient = getImageClient(signingCeiling(gate));
+            const imageClient = getImageClient(signingCeiling(gate), callRail);
             const response = await sendPaid(paid, () => action === "edit"
               ? imageClient.edit(prompt, normalizedImage!, {
                   model: selectedModel,

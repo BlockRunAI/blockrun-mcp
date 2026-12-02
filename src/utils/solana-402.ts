@@ -662,19 +662,36 @@ export async function solanaPaidAsyncPost(
     throw Object.assign(err, { statusCode: submitResp.status });
   }
 
-  if (!pollPath) throw new Error(`Submit response missing poll_url: ${JSON.stringify(submitData)}`);
-  const pollUrl = new URL(pollPath, apiUrl);
-  if (pollUrl.origin !== new URL(apiUrl).origin) {
-    throw new Error(`Refusing to send a payment signature to an off-gateway poll URL: ${pollUrl.origin}. No charge was made.`);
-  }
-
   // Which settlement model this route follows (see the module comment). The
   // gateway declares settled-at-submit on the wire — the header and the body
   // field are both read because a proxy can strip either — and the helper
   // never assumes it: an answer that says nothing is payment-on-completion.
+  // Read BEFORE the poll_url is validated: on a settled-at-submit route
+  // (music) the USDC has moved the moment this 2xx exists, so an unusable
+  // poll_url is a charge that stands, not "no charge was made" (post-0.58.0
+  // review: that plain error released the reservation and booked nothing).
   const settledAtSubmit =
     (submitResp.headers.get("x-payment-optimistic") || "").toLowerCase() === "true" ||
     submitData.payment_status === "settled_optimistic";
+  const unusablePollUrl = (why: string): Error =>
+    settledAtSubmit
+      ? new BilledJobError(
+          `${why} The gateway settled the payment at submit (payment_status settled_optimistic), so the charge stands` +
+            `${jobId ? ` (job ${jobId})` : ""}, but this client cannot poll the job. Do not start over: re-running ${tool} would start and charge a new job` +
+            `${jobId ? `; ask the gateway owner to collect job ${jobId}` : ""}.`,
+          { paidUsd: original.paidUsd, jobId, billing: "billed" },
+        )
+      : new Error(`${why} No charge was made.`);
+  if (!pollPath) throw unusablePollUrl(`Submit response missing poll_url: ${JSON.stringify(submitData)}.`);
+  let pollUrl: URL;
+  try {
+    pollUrl = new URL(pollPath, apiUrl);
+  } catch {
+    throw unusablePollUrl(`Submit response carried an unreadable poll_url (${JSON.stringify(pollPath)}).`);
+  }
+  if (pollUrl.origin !== new URL(apiUrl).origin) {
+    throw unusablePollUrl(`Refusing to send a payment signature to an off-gateway poll URL: ${pollUrl.origin}.`);
+  }
   notifyProgress(opts.onProgress, {
     jobId,
     status: typeof submitData.status === "string" ? submitData.status : undefined,

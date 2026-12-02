@@ -480,10 +480,20 @@ export function baseOnlyMessage(capability: string): string | null {
  * hardcoding `https://blockrun.ai/api` could not simply have a hostname swapped.
  */
 export function getApiBase(): string {
-  if (isApiKeyMode()) return getApiKeyBase();
-  const chain = getChain();
-  if (chain === "solana") return "https://sol.blockrun.ai/api";
-  return chain === "arc" ? ARC_API_URL : "https://blockrun.ai/api";
+  return isApiKeyMode() ? getApiKeyBase() : apiBaseFor(getChain());
+}
+
+/**
+ * getApiBase() for a rail read EARLIER in the call. A paid call reads its rail
+ * once and prices, confirms, signs and books against that one value; reading
+ * the live chain again after an await (the confirm dialog, an image download)
+ * let a concurrent blockrun_wallet action:"chain" switch the gateway under a
+ * reservation priced for another one.
+ */
+export function apiBaseFor(rail: "account" | PaymentChain): string {
+  if (rail === "account") return getApiKeyBase();
+  if (rail === "solana") return "https://sol.blockrun.ai/api";
+  return rail === "arc" ? ARC_API_URL : "https://blockrun.ai/api";
 }
 
 /**
@@ -1002,13 +1012,15 @@ type ClientOptions =
   | { apiKey: string; maxCostPerCall: number; timeout?: number }
   | { privateKey: `0x${string}`; apiUrl?: string; maxCostPerCall: number; timeout?: number };
 
-function evmClientOptions(maxCostPerCall: number, timeout?: number): ClientOptions {
+function evmClientOptions(maxCostPerCall: number, timeout?: number, chain?: PaymentChain): ClientOptions {
   const apiKey = getApiKey();
   // The same EVM key pays on Base and Arc; only the gateway differs. getChain()
   // is consulted on the wallet branch alone, so the account rail never probes.
+  // `chain`, when given, is the rail the call already priced against (see
+  // apiBaseFor): the client must pay on that one, not on whatever is live now.
   const base: ClientOptions = apiKey
     ? { apiKey, maxCostPerCall }
-    : { privateKey: getOrCreateWalletKey(), maxCostPerCall, ...(getChain() === "arc" ? { apiUrl: ARC_API_URL } : {}) };
+    : { privateKey: getOrCreateWalletKey(), maxCostPerCall, ...((chain ?? getChain()) === "arc" ? { apiUrl: ARC_API_URL } : {}) };
   return timeout ? { ...base, timeout } : base;
 }
 
@@ -1084,11 +1096,11 @@ export function getClient(): ApiClient {
  * `maxCostPerCall` is required: pass the call's reservation's
  * `gate.maxCostPerCall()` (utils/budget.ts).
  */
-export function buildClientWithTimeout(timeoutMs: number, maxCostPerCall: number): ApiClient {
-  if (!isApiKeyMode() && getChain() === "solana") {
+export function buildClientWithTimeout(timeoutMs: number, maxCostPerCall: number, chain?: PaymentChain): ApiClient {
+  if (!isApiKeyMode() && (chain ?? getChain()) === "solana") {
     return buildSolanaClient(maxCostPerCall, timeoutMs);
   }
-  return new LLMClient(evmClientOptions(maxCostPerCall, timeoutMs));
+  return new LLMClient(evmClientOptions(maxCostPerCall, timeoutMs, chain));
 }
 
 /**
@@ -1103,9 +1115,9 @@ export function buildClientWithTimeout(timeoutMs: number, maxCostPerCall: number
  * `gate.maxCostPerCall()`) be THIS call's ceiling: the SDK fixes it at
  * construction.
  */
-export function buildClient(maxCostPerCall: number): ApiClient {
-  if (!isApiKeyMode() && getChain() === "solana") return buildSolanaClient(maxCostPerCall);
-  return new LLMClient(evmClientOptions(maxCostPerCall));
+export function buildClient(maxCostPerCall: number, chain?: PaymentChain): ApiClient {
+  if (!isApiKeyMode() && (chain ?? getChain()) === "solana") return buildSolanaClient(maxCostPerCall);
+  return new LLMClient(evmClientOptions(maxCostPerCall, undefined, chain));
 }
 
 /**
@@ -1127,8 +1139,8 @@ export function getAnthropicClient(maxCostPerCall: number): AnthropicClient {
 }
 
 /** Base image client, built per call for the same reason as getAnthropicClient. */
-export function getImageClient(maxCostPerCall: number): ImageClient {
-  return new ImageClient(evmClientOptions(maxCostPerCall));
+export function getImageClient(maxCostPerCall: number, chain?: PaymentChain): ImageClient {
+  return new ImageClient(evmClientOptions(maxCostPerCall, undefined, chain));
 }
 
 /**

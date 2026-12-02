@@ -13,7 +13,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail } from "../utils/rail.js";
+import { activeRail, railChangedRefusal } from "../utils/rail.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl, type PaymentChain } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -481,7 +481,7 @@ export function videoPreflight(args: {
   seed?: number;
   watermark?: boolean;
   return_last_frame?: boolean;
-}, rail?: string): Preflight<{ model: string; billedSeconds: number; hasResolutionTable: boolean }> {
+}, rail: string = activeRail()): Preflight<{ model: string; billedSeconds: number; hasResolutionTable: boolean }> {
   const {
     model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url,
     reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format,
@@ -505,7 +505,7 @@ export function videoPreflight(args: {
   // 2.5 reference request with last_frame_url was told to add image_url,
   // then that frame seeds and references do not mix, and only then that
   // the rail cannot serve it at all.
-  if (refs && !isApiKeyMode()) {
+  if (refs && rail !== "account") {
     return refuse(`Reference media (reference_image_urls / reference_videos / reference_audios) is served only by the BlockRun account rail (api.blockrun.ai). The Base and Solana gateways refuse it with a 400 before quoting. Set BLOCKRUN_API_KEY to use the account rail, or drop the reference fields — image_url / last_frame_url frame seeding works on the wallet rails. No payment was taken.`);
   }
 
@@ -542,7 +542,7 @@ export function videoPreflight(args: {
     // same body (both probed unsigned 2026-09-29; 2.0 / 2.0-fast /
     // 2.0-mini / 1.5-pro quote on both). Refused here by name instead
     // of surfacing as "the endpoint did not return a quote".
-    if (selectedModel === SEEDANCE_25 && !isApiKeyMode() && getChain() === "solana") {
+    if (selectedModel === SEEDANCE_25 && rail === "solana") {
       return refuse(`${SEEDANCE_25} first-and-last-frame (last_frame_url) is not served by the Solana gateway yet — it refuses the request before quoting. Use it on Base (blockrun_wallet action:"chain" chain:"base") or the account rail (BLOCKRUN_API_KEY), or pick ${[...FIRST_LAST_FRAME_MODELS].filter((m) => m !== SEEDANCE_25).join(", ")}, which support it on Solana. No payment was taken.`);
     }
     if (!image_url) {
@@ -724,7 +724,12 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
       try {
         // Every pre-gate check that needs no I/O, and the reserve — shared with
         // blockrun_quote (videoPreflight above).
-        const pre = videoPreflight({ model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame }, activeRail());
+        // The rail, read ONCE for the whole call: the preflight prices against
+        // it, the dialog shows that price, and the pin below pays and polls on
+        // it. Re-reading it after the dialog let a concurrent chain switch
+        // reserve one rail's price and sign another's.
+        const callRail = activeRail();
+        const pre = videoPreflight({ model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame }, callRail);
         if (!pre.ok) return { content: [{ type: "text" as const, text: formatError(pre.reason) }], isError: true };
         const { model: selectedModel, billedSeconds } = pre;
 
@@ -800,7 +805,13 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // (blockrun_wallet action:"chain") must not send its payment-signed
         // polls to the other chain's gateway, nor reword its outcome for a
         // rail it never paid on. Nothing about what is signed changes.
-        const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
+        // The rail may have been switched (blockrun_wallet action:"chain")
+        // while this call waited in the dialog. Pay on the rail it was priced
+        // and confirmed on, or not at all: nothing is signed yet, and the
+        // finally releases the reservation.
+        const railChange = railChangedRefusal(callRail);
+        if (railChange) return railChange;
+        const pinned = { rail: callRail as JobRail, apiBase: getApiBase() };
         pin = pinned;
         // A client that cancelled during validation or the dialog gets no paid
         // phase at all: nothing registered, signed or sent (finally releases).

@@ -13,7 +13,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
-import { activeRail } from "../utils/rail.js";
+import { activeRail, railChangedRefusal } from "../utils/rail.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { CANCELLED_BEFORE_PAYMENT, defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
@@ -159,7 +159,11 @@ Returns a permanent BlockRun-hosted URL.`,
       // This call's reserve, for the rail it would settle on now — the same
       // musicCost(activeRail()) blockrun_quote reports. Every check and
       // fallback below uses this one figure.
-      const trackCost = musicCost(activeRail());
+      // Read ONCE: the reserve, the dialog, the pin below (payment, polls,
+      // wording) and the booking all use this rail; re-reading it after the
+      // dialog let a concurrent chain switch price one rail and pay another.
+      const callRail = activeRail();
+      const trackCost = musicCost(callRail);
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
       let gate: ReturnType<typeof reserveBudget> | undefined;
@@ -224,7 +228,13 @@ Returns a permanent BlockRun-hosted URL.`,
         // (blockrun_wallet action:"chain") must not send its payment-signed
         // polls to the other chain's gateway, nor reword its outcome for a
         // rail it never paid on. Nothing about what is signed changes.
-        const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
+        // The rail may have been switched (blockrun_wallet action:"chain")
+        // while this call waited in the dialog. Pay on the rail it was priced
+        // and confirmed on, or not at all: nothing is signed yet, and the
+        // finally releases the reservation.
+        const railChange = railChangedRefusal(callRail);
+        if (railChange) return railChange;
+        const pinned = { rail: callRail as JobRail, apiBase: getApiBase() };
         pin = pinned;
         // A client that cancelled during validation or the dialog gets no paid
         // phase at all: nothing registered, signed or sent (finally releases).

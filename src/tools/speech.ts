@@ -24,7 +24,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail } from "../utils/rail.js";
+import { activeRail, railChangedRefusal } from "../utils/rail.js";
 import { getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
 import { apiAuthHeaders, isApiKeyMode } from "../utils/auth.js";
 import { apiKeyPost } from "../utils/api-key-call.js";
@@ -225,7 +225,10 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // "Base only" refusal this tool carried was stale, not protective.
 
         // The input checks and the reserve, shared with blockrun_quote.
-        const pre = speechPreflight({ action, input, model }, activeRail());
+        // The rail, read ONCE: the estimate, the dialog, the payment and the
+        // booking use this value (utils/rail.ts, railChangedRefusal).
+        const callRail = activeRail();
+        const pre = speechPreflight({ action, input, model }, callRail);
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
@@ -264,13 +267,17 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // reservation. No-ops when off, sub-threshold, or unsupported by the client.
         const confirm = await confirmSpend(server, { usd: cost, label: `speech · ${action === "sound_effect" ? "sound effect" : model}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
+        // A chain switch while the dialog waited: pay on the confirmed rail or
+        // not at all. Nothing is signed yet; the reservation is released below.
+        const railChange = railChangedRefusal(callRail);
+        if (railChange) return railChange;
 
         let data: { data?: Array<{ url: string; format?: string; characters?: number; duration_seconds?: number }>; model?: string };
         let billedUsd: number;
         let estimated = false;
 
         // ---- Rail 1: account API key. One POST, no quote, no signature. ----
-        if (isApiKeyMode()) {
+        if (callRail === "account") {
           // The Bearer IS the payment on this rail: a POST that never answers
           // may still be billed, so it is armed like a signed one.
           let r: Awaited<ReturnType<typeof apiKeyPost>>;
@@ -291,7 +298,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           estimated = r.paidUsd === null;
           txHash = r.txHash;
           book(r.paidUsd, cost);
-        } else if (getChain() === "solana") {
+        } else if (callRail === "solana") {
           // ---- Rail 2: Solana wallet, via the shared manual-x402 helper. ----
           const { solanaPaidPost } = await import("../utils/solana-402.js");
           // The quote, captured for the tracker: armed at the helper's
@@ -352,7 +359,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const rail = getChain() === "arc" ? "arc" : "base";
+        const rail = callRail === "arc" ? "arc" : "base";
         const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
         // Network = the active rail, lifetime within the 1h ceiling — refused
         // unsigned otherwise (utils/payment-terms.ts).

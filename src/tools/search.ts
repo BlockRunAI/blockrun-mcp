@@ -132,7 +132,10 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
       // line before rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        const pre = searchPreflight({ path, body }, activeRail());
+        // Read once: Arc prices search per source, so the client must pay on
+        // the rail the reserve was priced for, not the one live after the dialog.
+        const callRail = activeRail();
+        const pre = searchPreflight({ path, body }, callRail);
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
@@ -158,7 +161,7 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const client = buildClient(signingCeiling(gate)) as unknown as RawClient;
+          const client = buildClient(signingCeiling(gate), callRail === "account" ? undefined : callRail) as unknown as RawClient;
           const endpoint = cleanPath ? `/v1/search/${cleanPath}` : "/v1/search";
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawPost(client, endpoint, body ?? {});
