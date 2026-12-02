@@ -44,6 +44,7 @@ let walletKey: string | undefined = "test-solana-key";
 let keyUnavailableReason: string | undefined;
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    existingWalletAddress: async (c?: string) => (c === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E"),
     resolveSolanaKey: () => walletKey,
     solanaKeyUnavailableReason: () => (walletKey ? undefined : keyUnavailableReason),
     getApiBase: () => "https://blockrun.ai/api",
@@ -909,3 +910,51 @@ test("onProgress reports the job id, the settlement model the submit stated, and
   assert.deepEqual(r2, r);
   assert.equal(requests.length, requestsWithObserver);
 });
+
+// Post-0.58.0 review: the settlement status has to be read BEFORE the poll_url
+// is judged. On a settled-at-submit route (music) the USDC moved the moment
+// the 202 existed, so a missing, unreadable or off-gateway poll_url is a
+// charge that stands — not the plain "No charge was made" error it used to be,
+// which released the reservation, booked nothing, and invited a second job.
+// On a payment-on-completion route (video) nothing has settled, and the plain
+// refusal is still the truth.
+const settled202With = (pollUrl: unknown, viaHeaderOnly = false) => () => ({
+  status: 202, ok: true, headers: headers(viaHeaderOnly ? { "x-payment-optimistic": "true" } : {}),
+  json: async () => ({ id: "aud_9", status: "queued", ...(pollUrl === undefined ? {} : { poll_url: pollUrl }), ...(viaHeaderOnly ? {} : { payment_status: "settled_optimistic" }) }),
+});
+const UNUSABLE_POLL_URLS: Array<[string, unknown]> = [
+  ["missing", undefined],
+  ["off-gateway", "https://evil.example/api/v1/audio/generations/aud_9"],
+  ["unreadable", "http://[not a url"],
+];
+
+for (const [label, pollUrl] of UNUSABLE_POLL_URLS) {
+  for (const viaHeaderOnly of [false, true]) {
+    test(`settled-at-submit + ${label} poll_url (${viaHeaderOnly ? "x-payment-optimistic header" : "payment_status body"}): a BilledJobError — the charge stands, the job is named`, async () => {
+      script = [quote, settled202With(pollUrl, viaHeaderOnly)];
+      await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music), (err: Error) => {
+        assert.ok(err instanceof BilledJobError, `expected BilledJobError, got ${err.name}: ${err.message}`);
+        const billed = err as InstanceType<typeof BilledJobError>;
+        assert.equal(billed.billing, "billed");
+        assert.equal(billed.paidUsd, 0.5);
+        assert.equal(billed.jobId, "aud_9");
+        assert.match(err.message, /charge stands/);
+        assert.match(err.message, /aud_9/);
+        assert.match(err.message, /re-running blockrun_music would start and charge a new job/);
+        assert.doesNotMatch(err.message, /no charge was made/i);
+        return true;
+      });
+      assert.equal(gets().length, 0, "nothing is polled at a poll_url this client refuses");
+      assert.equal(signaturesCreated, 1, "only the submit's payment was ever signed");
+    });
+  }
+  test(`payment-on-completion + ${label} poll_url: still a plain refusal — nothing has settled`, async () => {
+    script = [quote, () => ({ status: 202, ok: true, headers: headers(), json: async () => ({ id: "vid_9", status: "queued", ...(pollUrl === undefined ? {} : { poll_url: pollUrl }) }) })];
+    await assert.rejects(solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast), (err: Error) => {
+      assert.ok(!(err instanceof BilledJobError), `a payment-on-completion submit settles nothing: ${err.message}`);
+      assert.match(err.message, /No charge was made/);
+      return true;
+    });
+    assert.equal(gets().length, 0);
+  });
+}

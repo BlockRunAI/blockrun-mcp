@@ -370,7 +370,22 @@ export async function apiKeyAsyncPost(
     );
   }
 
-  const absolutePollUrl = resolveGatewayUrl(pollUrl, apiBase);
+  // Validated AFTER the acceptance, so a poll_url this client refuses to
+  // follow (another origin, or not a URL at all) is still a billed job: the
+  // gateway answered 2xx and this rail bills on acceptance. A plain Error here
+  // released the reservation, booked nothing, and invited a second, billed
+  // submit (post-0.58.0 review).
+  let absolutePollUrl: string;
+  try {
+    absolutePollUrl = resolveGatewayUrl(pollUrl, apiBase);
+  } catch (err) {
+    throw new BilledJobError(
+      `The gateway accepted the job but its poll_url cannot be followed (${err instanceof Error ? err.message : String(err)}), ` +
+        `so the job cannot be polled from here. It has already been billed to the account${jobId ? `; job id ${jobId}` : ""} — ` +
+        `check https://user.blockrun.ai/dashboard/activity before submitting again.`,
+      { paidUsd: submitCost, jobId, billing: "billed" },
+    );
+  }
   let lastStatus = typeof submitted.status === "string" ? submitted.status : "queued";
   // The gateway accepted the job, and this rail bills on acceptance.
   notifyProgress(opts.onProgress, { jobId, status: lastStatus, chargedAtSubmit: true });

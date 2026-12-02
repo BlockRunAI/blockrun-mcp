@@ -137,11 +137,14 @@ export async function rawPost(
  * Reserving high stays. This only converts a reserve into what the gateway is
  * observed to charge, for the LEDGER.
  */
-export function ledgerFallback(reservedUsd: number): number {
+export function ledgerFallback(reservedUsd: number, rail?: string): number {
   if (!(reservedUsd > 0)) return 0;
   // withTxFee() adds exactly one fee, whatever the route's per-element maths.
   const base = Math.max(0, reservedUsd - TRANSACTION_FEE_USD);
-  if (isApiKeyMode() || getChain() === "solana") return base;
+  // `rail`, when given, is the rail the call already priced and paid on (see
+  // utils/rail.ts): the booking must not follow a chain switched since.
+  const feeless = rail !== undefined ? rail === "account" || rail === "solana" : isApiKeyMode() || getChain() === "solana";
+  if (feeless) return base;
   // Never book more than was reserved. Structural, not incidental: a reserve
   // smaller than one fee would otherwise book a fee with no base under it.
   return Math.min(reservedUsd, base + OBSERVED_GATEWAY_TX_FEE_USD);

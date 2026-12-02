@@ -13,7 +13,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail } from "../utils/rail.js";
+import { activeRail, type Rail } from "../utils/rail.js";
 import { getChain, getImageClient } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -464,6 +464,9 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
       // Hoisted for the outer catch: a timeout after the payment was sent has
       // to be booked, and the catch needs the reserve when no quote was seen.
       let estimatedCostForCatch = 0;
+      // The call's rail, read once in the try (see there); hoisted so the
+      // catch books on the rail the call paid on.
+      let callRail: Rail | undefined;
       // Armed only while a request carrying the payment is outstanding, on
       // every rail — settled by a response, per call. 0.50.0's boolean was
       // cleared in a `.finally` the catch never observed on the account rail,
@@ -483,15 +486,22 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
       };
       const chargeStands = (why: string) => {
         const booked = bookedUsd as number | null;
-        const where = isApiKeyMode() ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
+        const where = (callRail ? callRail === "account" : isApiKeyMode()) ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
         return {
           content: [{ type: "text" as const, text: `Image generation settled and the charge stands — $${(booked ?? 0).toFixed(4)} is booked against your budget — but the result could not be used: ${why}\nCheck ${where} before doing anything else; re-running blockrun_image would charge a second render.` }],
           isError: true as const,
         };
       };
       try {
+        // The rail, read ONCE: the estimate, the confirm dialog, the payment
+        // (gateway, network, client) and the booking all use this value. The
+        // source images load and the dialog waits between here and the
+        // payment, and a concurrent chain switch in that window used to make
+        // the call reserve and confirm one rail's price and sign another's
+        // (Arc's media quote is 5% above Base's).
+        callRail = activeRail();
         // The edit-mode refusals and the reserve, shared with blockrun_quote.
-        const pre = imagePreflight({ action, model, image, mask, size }, activeRail());
+        const pre = imagePreflight({ action, model, image, mask, size }, callRail);
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
@@ -567,12 +577,12 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // from a live-verified rate table, not read off a response, and has
           // always been labelled exact; the account rail flips this when its
           // cost header is present, Solana when its 402 amount parses.
-          let costIsEstimate = isApiKeyMode();
+          let costIsEstimate = callRail === "account";
           // isApiKeyMode() first: on the account rail getChain() can still say
           // "solana" (it is the default for a machine with no wallet), and this
           // branch would then look for a Solana key that a key-only user has
           // never had. getImageClient() below is already API-key aware.
-          if (isApiKeyMode()) {
+          if (callRail === "account") {
             // ---- Account rail: one POST, exact cost from the response. ----
             //
             // This used to go through getImageClient(), which parses the body
@@ -617,7 +627,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             costIsEstimate = r.paidUsd === null;
             book(r.paidUsd, estimatedCost);
             imageUrl = (r.data as { data?: Array<{ url?: string }> }).data?.[0]?.url;
-          } else if (getChain() === "solana") {
+          } else if (callRail === "solana") {
             // Solana: manual x402 against the sol.blockrun.ai gateway (the SDK's
             // ImageClient signs Base/EVM payments only). Record the ACTUAL cost
             // from the 402 quote — the Solana gateway prices carry a markup over
@@ -693,7 +703,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // $0.001. Booking the reserve verbatim tripped caps early on
             // every Base image (audit round 3); ledgerFallback is the same
             // reconstruction the path tools use.
-            const observedUsd = ledgerFallback(estimatedCost);
+            const observedUsd = ledgerFallback(estimatedCost, callRail);
             // The SDK signs and sends the payment inside this call, so the
             // whole call is the paid window. Its unpaid 402 probe is inside
             // it too — the SDK offers no seam between the two — so a probe
@@ -705,7 +715,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // and signs it, so without one a quote far above estimateCost was
             // paid and booked at observedUsd. Now it is refused unsigned
             // (SpendLimitError), like the Solana branch's assertQuoteNearEstimate.
-            const imageClient = getImageClient(signingCeiling(gate));
+            const imageClient = getImageClient(signingCeiling(gate), callRail);
             const response = await sendPaid(paid, () => action === "edit"
               ? imageClient.edit(prompt, normalizedImage!, {
                   model: selectedModel,
@@ -738,7 +748,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // settled amount "estimated" is as misleading as the reverse, and it
           // invites someone to discount a figure that reconciles exactly.
           const costLine = costIsEstimate
-            ? `Cost: ~$${billedUsd.toFixed(4)} (estimated${isApiKeyMode() ? " — billed to your BlockRun account at exact usage; see https://user.blockrun.ai/dashboard/activity" : ""})`
+            ? `Cost: ~$${billedUsd.toFixed(4)} (estimated${callRail === "account" ? " — billed to your BlockRun account at exact usage; see https://user.blockrun.ai/dashboard/activity" : ""})`
             : `Cost: $${billedUsd.toFixed(4)}`;
           const textBlock = {
             type: "text" as const,
@@ -776,7 +786,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // async helper (0.52.2): the account rail, and a Solana route that
           // settled at submit. A USDC transfer already on-chain is not "billed
           // to the account", and the account dashboard has no record of it.
-          const account = isApiKeyMode();
+          const account = (callRail ? callRail === "account" : isApiKeyMode());
           const what = err.billing === "billed"
             ? account
               ? `Image generation did not return an image, but the gateway accepted the render${err.jobId ? ` (job ${err.jobId})` : ""} and the account is charged when it completes.`
@@ -803,7 +813,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // Booked at what the Base success path books (ledgerFallback of the
           // reserve), as a precaution: over-counting is recoverable,
           // under-counting a real charge invites a second render.
-          const precautionUsd = ledgerFallback(estimatedCostForCatch);
+          const precautionUsd = ledgerFallback(estimatedCostForCatch, callRail);
           recordActualSpend(budget, null, precautionUsd, agent_id);
           return {
             content: [{ type: "text", text: `${text} $${precautionUsd.toFixed(4)} has been booked against your budget as a precaution.` }],
@@ -813,14 +823,14 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // A paid request that never answered on the wallet rails (or an SDK
         // call that dropped mid-payment on Base): the gateway settles on its
         // own clock, so this is booked and said out loud.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCostForCatch, what: "Image generation" });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCostForCatch, what: "Image generation", ...(callRail ? { account: callRail === "account" } : {}) });
         if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
         // A refusal the SDK made BEFORE signing (4.6's authorization-lifetime
         // cap: "Refusing to sign: … Nothing was signed or sent.") is a
         // PaymentError too, and the wallet was never asked: no top-up for it.
         if (err instanceof PaymentError && !isExplicitlyUncharged(errMsg)) {
           return {
-            content: [{ type: "text", text: `Image generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Image generation needs USDC — your wallet is out of funds. ${(await launchTopUp(callRail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }

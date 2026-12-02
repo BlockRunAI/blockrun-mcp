@@ -25,16 +25,32 @@ const fakeFetch = async () => {
 };
 
 let openCalls: string[] = [];
+let liveChain: "base" | "solana" | "arc" = "base";
+let walletInfoCalls = 0;
+let addressAskedFor: unknown[] = [];
+let evmWallet: string | null | "error" = "0x34913A202138c83D0ed5FcA84E15da456d24402E";
 mock.module("open", { defaultExport: async (url: string) => { openCalls.push(url); return {}; } });
 mock.module("../src/utils/http.js", { namedExports: { fetchWithTimeout: fakeFetch, isTimeoutError: () => false } });
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    // The address for an explicit rail, never minting. Records what it was
+    // asked for; `evmWallet` null = no EVM wallet exists, "error" = keychain failure.
+    existingWalletAddress: async (c?: string) => {
+      addressAskedFor.push(c);
+      if (c === "solana") return "So1anaPubkey1111111111111111111111111111111";
+      if (evmWallet === "error") throw new Error("could not read the wallet key from the OS keychain (locked)");
+      return evmWallet;
+    },
     getApiBase: () => "https://blockrun.ai/api",
     resolveGatewayUrl: (u: string) => (u.startsWith("http") ? u : `https://blockrun.ai/api${u.startsWith("/api/") ? u.slice(4) : u}`),
 
-    getChain: () => "base",
+    getChain: () => liveChain,
     getOrCreateWalletKey: () => TEST_KEY,
-    getWalletInfo: async () => ({ address: "0x34913A202138c83D0ed5FcA84E15da456d24402E" }),
+    // The LIVE wallet: it follows the live chain, the way the real one does.
+    getWalletInfo: async () => {
+      walletInfoCalls++;
+      return { address: liveChain === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E" };
+    },
   },
 });
 // What the 402 quotes. The onramp link is FREE by contract ($0 = the signature
@@ -182,4 +198,52 @@ test("launchTopUp follows the rail it is given, not the live chain", async () =>
     assert.equal(openCalls.length, 0, `${rail}: no browser opened`);
     assert.equal(signCalls, 0, `${rail}: nothing signed`);
   }
+});
+
+// Post-0.58.0 review: a paid call's error path passes the rail it PAID on. The
+// address has to be resolved for that rail too — getWalletInfo() follows the
+// LIVE chain, so after a Base-paid call was refused and the chain had switched
+// to Solana it handed the Solana address to a Base onramp ("send USDC on Base
+// to <Solana address>"), and could even provision a Solana wallet to do it.
+test("launchTopUp(rail) resolves the address for THAT rail, not the live chain's wallet", async () => {
+  liveChain = "solana"; // switched after the Base-paid call was refused
+  fetchCall = 0; openCalls = []; signCalls = 0; walletInfoCalls = 0; addressAskedFor = []; quotedAmount = "0"; termsOverride = {};
+  try {
+    const r = await launchTopUp("base");
+    assert.deepEqual(addressAskedFor, ["base"], "the EVM address is asked for explicitly");
+    assert.equal(walletInfoCalls, 0, "the live (Solana) wallet is never consulted, so it is never provisioned");
+    assert.match(r.note, new RegExp(`Base wallet ${ADDRESS}`), r.note);
+    assert.doesNotMatch(r.note, /So1ana/, "a Base onramp never names the Solana address");
+  } finally {
+    liveChain = "base";
+  }
+});
+
+test("launchTopUp(rail) never mints: no wallet on that rail is said, and a keychain failure is not 'none'", async () => {
+  liveChain = "solana";
+  try {
+    evmWallet = null;
+    fetchCall = 0; walletInfoCalls = 0;
+    const none = await launchTopUp("base");
+    assert.equal(none.opened, false);
+    assert.match(none.note, /No base wallet on this machine/);
+    assert.equal(fetchCall, 0, "no onramp mint without an address");
+    assert.equal(walletInfoCalls, 0);
+
+    evmWallet = "error";
+    const locked = await launchTopUp("arc");
+    assert.match(locked.note, /Could not read your arc wallet/);
+    assert.match(locked.note, /do not create a new one/);
+  } finally {
+    liveChain = "base";
+    evmWallet = ADDRESS;
+  }
+});
+
+test("without a rail (blockrun_wallet action:\"deposit\") the live wallet is still the one meant", async () => {
+  fetchCall = 0; walletInfoCalls = 0; addressAskedFor = []; quotedAmount = "0"; termsOverride = {};
+  const r = await launchTopUp();
+  assert.equal(walletInfoCalls, 1);
+  assert.deepEqual(addressAskedFor, []);
+  assert.match(r.note, new RegExp(ADDRESS));
 });

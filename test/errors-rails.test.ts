@@ -26,7 +26,7 @@ mock.module("../src/utils/auth.js", {
   namedExports: { isApiKeyMode: () => apiKeyMode },
 });
 mock.module("../src/utils/wallet.js", {
-  namedExports: { getChain: () => { getChainCalls++; return chain; } },
+  namedExports: { existingWalletAddress: async (c?: string) => (c === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E"), getChain: () => { getChainCalls++; return chain; } },
 });
 
 const { formatError, basePaymentReplayHedge } = await import("../src/utils/errors.js");

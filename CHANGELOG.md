@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+### Fixed — a job the gateway already billed is always booked, and a call pays on the rail it was priced on
+
+Found in a post-release review of 0.58.0.
+
+- **Account rail: an accepted job with an unusable `poll_url` is now booked as
+  billed.** The account rail bills an async video, music or image job when
+  the gateway answers 202. The `poll_url` was then validated before anything
+  classified the failure as billed. A `poll_url` on another origin, or one that
+  was not a URL, threw a plain error. The tool released the reservation and
+  booked nothing, and a retry billed a second job. Now every failure after the
+  acceptance is billed: the submit's cost header is booked (the estimate if
+  the header is absent), the job is named, and the error never says to try
+  again.
+- **Solana: a settled-at-submit job with an unusable `poll_url` is now booked
+  as billed.** The Solana async helper validated the `poll_url` before reading
+  the settlement status. On a route that settles at submit (music), a 202
+  marked `settled_optimistic` with a missing, unreadable or off-gateway
+  `poll_url` had already moved USDC, but the tool said "No charge was made"
+  and booked nothing. The settlement status is now read first. In that case
+  the error states that the charge stands and names the job. A
+  payment-on-completion submit (video) still refuses plainly, because nothing
+  has settled.
+- **A call now uses one rail from start to finish.** Image, video, music,
+  speech and realface priced the call on the rail active at their preflight,
+  then re-read the live rail. That happened after the confirm dialog, after
+  image loading and after the unpaid 402 probe. A switch in any of those
+  windows (`blockrun_wallet action:"chain"`, or another process rewriting the
+  shared `~/.blockrun/.chain`) made a call reserve and confirm the Base price,
+  sign Arc's quote (5% higher on media), and book the Base estimate.
+  - Each call now reads its rail once, and everything after that comes from
+    the value: the gateway base for the quote, the submit and every poll
+    (`apiBaseFor`), the payment network, the signing client
+    (`getImageClient`/`buildClient` take the pinned chain) and the ledger
+    fallback.
+  - Nothing after the read consults the live chain, so a later switch does not
+    affect the call: it completes on the rail it was priced and confirmed on.
+  - Search, whose Arc price differs, pays and books on the rail it was priced
+    on too.
+  - The out-of-funds advice follows the call's rail too. `launchTopUp(rail)`
+    resolves the address for that rail (the EVM wallet for Base/Arc, the
+    Solana wallet for Solana) and never creates one. It used to take the
+    live wallet: after a Base payment was refused and the chain had switched
+    to Solana, it opened a Base onramp for the Solana address.
+  - realface, image and speech also word their error paths, and book their
+    give-ups, for the rail the call paid on.
+
 ## 0.58.0
 
 ### Changed — @blockrun/llm 4.6.2

@@ -38,6 +38,7 @@ const stubClient = {
 };
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    existingWalletAddress: async (c?: string) => (c === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E"),
     getApiBase: () => "https://blockrun.ai/api",
     resolveGatewayUrl: (u: string) => u,
     getChain: () => (rail === "solana" ? "solana" : "base"),
@@ -287,7 +288,8 @@ test("every shared-client path tool builds a fresh client per call, never the si
     assert.doesNotMatch(src, /\bgetClient\(\)/, `${f}.ts must not read the shared client — its spend counter is shared too`);
     // Per call AND with this call's signing ceiling (utils/budget.ts): the SDK
     // fixes maxCostPerCall at construction, so a shared client could not carry it.
-    assert.match(src, /\bbuildClient\(signingCeiling\(gate\)\)/, `${f}.ts builds a per-call client with the call's ceiling`);
+    // (search also pins the rail it priced on: its Arc price differs.)
+    assert.match(src, /\bbuildClient\(signingCeiling\(gate\)(, [^)]+)?\)/, `${f}.ts builds a per-call client with the call's ceiling`);
   }
 });
 

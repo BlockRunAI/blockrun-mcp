@@ -24,8 +24,8 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail } from "../utils/rail.js";
-import { getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
+import { activeRail, type Rail } from "../utils/rail.js";
+import { apiBaseFor, getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
 import { apiAuthHeaders, isApiKeyMode } from "../utils/auth.js";
 import { apiKeyPost } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
@@ -210,6 +210,9 @@ Returns a hosted audio URL — download immediately if you need to keep the file
       let bookedUsd: number | null = null;
       // Hoisted with it: the receipt, so the charge-stands sentence can name it.
       let txHash: string | null | undefined;
+      // The call's rail, read once below; hoisted so the catch's top-up advice
+      // names the rail this call paid on, not whatever is active by then.
+      let callRail: Rail | undefined;
       const book = (paidUsd: number | null, reserve: number) => {
         recordActualSpend(budget, paidUsd, reserve, agent_id);
         bookedUsd = paidUsd ?? reserve;
@@ -225,7 +228,12 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // "Base only" refusal this tool carried was stale, not protective.
 
         // The input checks and the reserve, shared with blockrun_quote.
-        const pre = speechPreflight({ action, input, model }, activeRail());
+        // The rail, read ONCE: the estimate, the dialog, the payment (gateway,
+        // network, key) and the booking use this value, and nothing after this
+        // line consults the live chain — a switch mid-call (even from another
+        // process, via ~/.blockrun/.chain) does not move this call.
+        callRail = activeRail();
+        const pre = speechPreflight({ action, input, model }, callRail);
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
@@ -270,7 +278,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         let estimated = false;
 
         // ---- Rail 1: account API key. One POST, no quote, no signature. ----
-        if (isApiKeyMode()) {
+        if (callRail === "account") {
           // The Bearer IS the payment on this rail: a POST that never answers
           // may still be billed, so it is armed like a signed one.
           let r: Awaited<ReturnType<typeof apiKeyPost>>;
@@ -291,7 +299,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           estimated = r.paidUsd === null;
           txHash = r.txHash;
           book(r.paidUsd, cost);
-        } else if (getChain() === "solana") {
+        } else if (callRail === "solana") {
           // ---- Rail 2: Solana wallet, via the shared manual-x402 helper. ----
           const { solanaPaidPost } = await import("../utils/solana-402.js");
           // The quote, captured for the tracker: armed at the helper's
@@ -332,7 +340,8 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           book(r.paidUsd, cost);
         } else {
         // ---- Rail 3: Base wallet. The original EIP-3009 402 flow. ----
-        const endpoint = `${getApiBase()}${path}`;
+        // From the call's rail read, never the live chain (see callRail).
+        const endpoint = `${apiBaseFor(callRail)}${path}`;
         const privateKey = getOrCreateWalletKey();
         const account = privateKeyToAccount(privateKey);
 
@@ -352,7 +361,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const rail = getChain() === "arc" ? "arc" : "base";
+        const rail = callRail === "arc" ? "arc" : "base";
         const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
         // Network = the active rail, lifetime within the 1h ceiling — refused
         // unsigned otherwise (utils/payment-terms.ts).
@@ -476,7 +485,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // (Widened: TS narrows a closure-assigned `let` to never here.)
         const booked = bookedUsd as number | null;
         if (booked !== null) {
-          const where = isApiKeyMode() ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
+          const where = (callRail ? callRail === "account" : isApiKeyMode()) ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
           return {
             content: [{ type: "text", text: `Speech generation settled and the charge stands — $${booked.toFixed(4)} was charged${txHash ? ` (tx ${txHash})` : ""} and is booked against your budget — but the result could not be used: ${errMsg}
 Check ${where} before doing anything else; re-running blockrun_speech would charge again.` }],
@@ -485,9 +494,9 @@ Check ${where} before doing anything else; re-running blockrun_speech would char
         }
         // Account mode has no wallet to fund — apiKeyPost already returns the
         // right remedy (top up credit at the portal), so don't overwrite it.
-        if (isPaymentRejectionError(errMsg) && !isApiKeyMode()) {
+        if (isPaymentRejectionError(errMsg) && !(callRail ? callRail === "account" : isApiKeyMode())) {
           return {
-            content: [{ type: "text", text: `Speech generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Speech generation needs USDC — your wallet is out of funds. ${(await launchTopUp(callRail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }
@@ -495,7 +504,7 @@ Check ${where} before doing anything else; re-running blockrun_speech would char
         // on its own clock, so this is booked (the quote where one was seen,
         // else the reserve) and said out loud — the finally below releases the
         // reservation, and a bare "failed" invites a retry that pays twice.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: reservedCost, what: "Speech generation" });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: reservedCost, what: "Speech generation", ...(callRail ? { account: callRail === "account" } : {}) });
         if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
         return {
           content: [{ type: "text", text: formatError(`Speech generation failed: ${errMsg}`) }],

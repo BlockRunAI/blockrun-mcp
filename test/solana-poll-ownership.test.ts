@@ -44,6 +44,7 @@ mock.module("../src/utils/http.js", {
 });
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    existingWalletAddress: async (c?: string) => (c === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E"),
     resolveSolanaKey: () => "test-solana-key",
     solanaKeyUnavailableReason: () => undefined,
     getApiBase: () => "https://blockrun.ai/api",
