@@ -37,6 +37,28 @@ realface, Solana image) already checked the quote before signing.
   real charge.
 - The shared client that lists models never pays. It carries the smallest
   limit the SDK accepts, one USDC micro-unit.
+- **Images are reserved at what the gateway quotes for them.** Both chat
+  routes quote each image at a fixed 1,000 tokens (x1.2), whatever its size.
+  This server sized an image URL at its JSON (about 40 tokens) and a base64
+  image at its full length. With the reserve now also the signing limit,
+  `claude-opus-5` with four image URLs, or `claude-sonnet-5` with ten, was
+  refused unsigned, and two 300 KB base64 images reserved $1.65 for a call
+  quoted at about $0.05. The reserve now counts each image, URL or base64,
+  at the gateway's count, plus the gateway's per-message overhead. The
+  native-path ledger counts images the same way.
+- **The refusal says what to do.** A `SpendLimitError` reply now gives the
+  quote, this call's spending limit, what the limit is made of, and how to
+  raise the budget if that is what limited it. It no longer suggests trying
+  another model.
+- **The account rail holds no headroom.** With an API key nothing is signed,
+  so the budget headroom is not held for the call and concurrent calls can
+  still reserve it.
+- **Search on Arc is reserved per source.** arc.blockrun.ai still charges
+  $0.025 (plus 5%) per requested source, $0.2635 for the default 10, where
+  Base and Solana charge a flat $0.08. The flat reserve was 3x short there,
+  so every Arc search was refused unsigned. Arc now reserves the per-source
+  price. `npm run verify:prices` now probes Arc as a third gateway, and
+  probes vision calls on both chat routes.
 
 ### Changed — `@blockrun/llm` 3.26.5 → 4.6.1
 
@@ -60,6 +82,12 @@ is handled now:
   double-send guard, where a 402 used to clear it as "nothing moved". On Base
   and Arc, exa and defi still explain the routes' 502-without-nonce-release
   case.
+- **A refused payment the SDK tags "paid-or-in-doubt" is treated as in
+  doubt.** `SolanaLLMClient` tags a 402 to the paid request this way, because
+  the gateway may have broadcast the transfer before refusing. It is booked as
+  a precaution, the reply says it may have been charged, and chat does not
+  fall back to another paid model. An untagged refusal still means nothing
+  was charged.
 - **`SpendLimitError`** (the limit above) means nothing was signed. It books
   nothing and gives no funding advice, and the chat routing loop may try the
   next model under the same limit. Base image used to answer any

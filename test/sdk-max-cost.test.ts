@@ -35,6 +35,9 @@ const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const SOL_PAYTO = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
 const SOL_FEE_PAYER = "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k";
 const SOL_USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+// A 32-byte blockhash in the 402's `extra`: the SDK signs against it instead of
+// asking the RPC, so a Solana payment can be built with the network refused.
+const SOL_BLOCKHASH = "8mVGLhExXZw2yaxvbQUc4cXV9yr1fdMYpBDEUm1mQEJw";
 
 type Seen = { unpaid: string[]; paid: string[]; refused: string[] };
 const seen: Seen = { unpaid: [], paid: [], refused: [] };
@@ -45,6 +48,10 @@ let quoteFor: (reservedUsd: number) => number = (r) => r * 10;
 let unpaidOverride: ((url: string) => Response | null) | null = null;
 /** Response to a request that carried a payment. */
 let paidResponse: (url: string) => Response = (url) => okFor(url);
+/** When set, the 402's amount is computed from the request itself (the gateway's estimator, mirrored). */
+let quoteFromBody: ((url: string, body: Record<string, unknown>) => number) | null = null;
+/** Every quote the mock issued, with the reservation in force at the time. */
+const issued: Array<{ url: string; usd: number; reservedUsd: number }> = [];
 /** The ledger of the tool call in flight — its `spent` IS the reservation. */
 let liveBudget: BudgetState | null = null;
 
@@ -53,6 +60,17 @@ function okFor(url: string): Response {
   if (path.endsWith("/v1/chat/completions")) {
     const frame = { id: "c1", model: "openai/gpt-5.6-terra", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }] };
     return new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+  if (path.endsWith("/v1/messages")) {
+    const ev = (type: string, data: unknown) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+    const sse =
+      ev("message_start", { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-opus-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }) +
+      ev("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+      ev("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } }) +
+      ev("content_block_stop", { type: "content_block_stop", index: 0 }) +
+      ev("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } }) +
+      ev("message_stop", { type: "message_stop" });
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
   }
   if (path.includes("/v1/images/")) {
     return Response.json({ created: 1, data: [{ url: "https://cdn.example/x.png" }] });
@@ -64,7 +82,7 @@ function paymentRequired(url: string, usd: number): Response {
   const u = new URL(url);
   const amount = String(Math.round(usd * 1e6));
   const accept = u.hostname === SOL_HOST
-    ? { scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount, asset: SOL_USDC, payTo: SOL_PAYTO, maxTimeoutSeconds: 300, extra: { feePayer: SOL_FEE_PAYER } }
+    ? { scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount, asset: SOL_USDC, payTo: SOL_PAYTO, maxTimeoutSeconds: 300, extra: { feePayer: SOL_FEE_PAYER, recentBlockhash: SOL_BLOCKHASH } }
     : { scheme: "exact", network: "eip155:8453", amount, asset: BASE_USDC, payTo: BASE_PAYTO, maxTimeoutSeconds: 300, extra: { name: "USD Coin", version: "2" } };
   const body = { x402Version: 2, accepts: [accept], resource: { url, description: "test quote" } };
   return new Response(JSON.stringify(body), {
@@ -92,7 +110,10 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   const override = unpaidOverride?.(url) ?? null;
   if (override) return override;
   assert.ok(liveBudget, "a gateway request arrived with no tool call in flight");
-  return paymentRequired(url, quoteFor(liveBudget.spent));
+  const raw = init?.body ?? (input instanceof Request ? await input.clone().text() : undefined);
+  const usd = quoteFromBody && typeof raw === "string" ? quoteFromBody(url, JSON.parse(raw)) : quoteFor(liveBudget.spent);
+  issued.push({ url, usd, reservedUsd: liveBudget.spent });
+  return paymentRequired(url, usd);
 }) as typeof fetch;
 process.on("exit", () => { globalThis.fetch = realFetch; });
 
@@ -160,6 +181,8 @@ const PATHS: Path[] = [
 
 beforeEach(() => {
   seen.unpaid = []; seen.paid = []; seen.refused = [];
+  quoteFromBody = null;
+  issued.length = 0;
   quoteFor = (r) => r * 10;
   unpaidOverride = null;
   paidResponse = (url) => okFor(url);
@@ -180,7 +203,11 @@ for (const p of PATHS) {
       assert.deepEqual(seen.paid, [], `a payment was SENT for a 10x quote:\n${out}`);
       assert.deepEqual(seen.refused, [], `a Solana payment was being BUILT for a 10x quote:\n${out}`);
       assert.match(out, /nothing was charged/i, out);
-      assert.match(out, /more than the \$[0-9.]+ this server lets it sign/, out);
+      assert.match(out, /above this call's spending ceiling of \$[0-9.]+/, out);
+      // Quoted vs limit, and how to raise it — never "pick another model".
+      assert.match(out, /quoted \$[0-9.]+ for this call/, out);
+      assert.match(out, /action:"budget"/, out);
+      assert.doesNotMatch(out, /another model|substituted|repriced/i, out);
       assert.doesNotMatch(out, /needs funding|out of funds|Send USDC|MAY have/, out);
       assert.equal(budget.spent, 0, `nothing may be booked or left reserved; spent=${budget.spent}\n${out}`);
       assert.equal(budget.calls, 0, out);
@@ -237,7 +264,7 @@ test("base · search: a quote inside the tolerance but past the remaining budget
   const out = textOf(res);
   assert.equal(res.isError, true, out);
   assert.deepEqual(seen.paid, [], out);
-  assert.match(out, new RegExp(`this server lets it sign`), out);
+  assert.match(out, /spending ceiling/, out);
   assert.match(out, new RegExp(`\\$${(estimate + 0.001).toFixed(6)}`), `the limit is the estimate plus what the budget had left:\n${out}`);
   assert.equal(budget.spent, 0);
 });
@@ -335,4 +362,173 @@ test("base · exa: 502 then PAYMENT_REPLAY → in doubt, booked, the Exa hedge, 
   // And it IS the SDK's class, not a look-alike this suite made up.
   const sdkReplay = paymentRejectedErrorFromBody({ code: "PAYMENT_REPLAY" }, 402);
   assert.equal(sdkReplay.name, "PaymentReplayError");
+});
+
+// ------------------------------------------------ vision: images in the prompt ----
+//
+// The gateway prices every image at a FIXED token count, whatever its bytes:
+//   - /v1/chat/completions: a 2,500-character placeholder per image_url part,
+//     at 2.5 chars/token = 1,000 tokens (blockrun src/app/api/v1/chat/
+//     completions/route.ts, messagesForTokenEstimate);
+//   - /v1/messages: IMAGE_QUOTE_TOKENS = 1,000 per image block (blockrun
+//     src/lib/quote-input-coverage.ts, estimateAnthropicInputTokens);
+// both then x1.2, with 10 tokens of overhead per message (blockrun
+// src/lib/chat-quote.ts, estimateInputTokens). This server used to size an
+// image at its JSON — ~80 chars for a URL — so a vision call reserved ~40
+// tokens per image, and once the reserve became the signing ceiling,
+// claude-opus-5 with a handful of images was refused unsigned.
+//
+// The quote below is the GATEWAY's, recomputed from the exact body the real
+// SDK sent — mirrored from blockrun origin/main (2026-12-02), not from this
+// repo's estimator, so the test cannot agree with a bug by construction.
+
+const GW_CHARS_PER_TOKEN = 2.5; // chat-quote.ts estimateTokens
+const GW_BUFFER = 1.2; // estimateInputTokens' safety buffer
+const GW_MESSAGE_OVERHEAD = 10; // estimateInputTokens, per message
+const GW_IMAGE_PLACEHOLDER_CHARS = 2500; // completions route.ts, per image_url
+const GW_IMAGE_QUOTE_TOKENS = 1000; // quote-input-coverage.ts IMAGE_QUOTE_TOKENS
+const GW_PLATFORM_FEE_FACTOR = 1.05; // chat-quote.ts CHAT_PLATFORM_FEE_FACTOR
+const GW_MIN_PAYMENT_USD = 0.001;
+
+function gwEstimateInputTokens(messages: Array<{ role: string; content: string }>): number {
+  const text = messages.map((m) => `${m.role}: ${m.content}`).join("\n");
+  return Math.ceil((Math.ceil(text.length / GW_CHARS_PER_TOKEN) + messages.length * GW_MESSAGE_OVERHEAD) * GW_BUFFER);
+}
+type Part = { type?: string; text?: string };
+function gwCompatInputTokens(body: Record<string, unknown>): number {
+  const msgs = (body.messages as Array<{ role: string; content: unknown }>).map((m) => {
+    if (!Array.isArray(m.content)) return { role: m.role, content: (m.content as string) || "" };
+    const parts = m.content as Part[];
+    const text = parts.filter((p) => p.type === "text" && p.text).map((p) => p.text).join("\n");
+    return { role: m.role, content: text + " ".repeat(parts.filter((p) => p.type === "image_url").length * GW_IMAGE_PLACEHOLDER_CHARS) };
+  });
+  return gwEstimateInputTokens(msgs);
+}
+function gwNativeInputTokens(body: Record<string, unknown>): number {
+  const msgs: Array<{ role: string; content: string }> = [];
+  let known = 0;
+  if (typeof body.system === "string" && body.system) msgs.push({ role: "system", content: body.system });
+  for (const m of body.messages as Array<{ role: string; content: unknown }>) {
+    if (typeof m.content === "string") { msgs.push({ role: m.role, content: m.content }); continue; }
+    const blocks = m.content as Part[];
+    known += blocks.filter((b) => b.type === "image").length * GW_IMAGE_QUOTE_TOKENS;
+    msgs.push({ role: m.role, content: blocks.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n") });
+  }
+  return gwEstimateInputTokens(msgs) + Math.ceil(known * GW_BUFFER);
+}
+const { CHAT_PRICE_PER_MTOKEN } = await import("../src/utils/constants.js");
+/** The gateway's exact chat quote (quoteChatPrice + the rail's tx fee), in whole micro-USDC. */
+function gwChatQuote(url: string, body: Record<string, unknown>): number {
+  const native = new URL(url).pathname.endsWith("/v1/messages");
+  const model = String(body.model);
+  const rate = CHAT_PRICE_PER_MTOKEN[model.includes("/") ? model : `anthropic/${model}`];
+  assert.ok(rate, `no price row for ${model}`);
+  const inTok = native ? gwNativeInputTokens(body) : gwCompatInputTokens(body);
+  const outTok = Number(body.max_tokens);
+  const txFee = new URL(url).hostname === SOL_HOST ? 0 : 0.001;
+  const usd = Math.max(((inTok * rate.input + outTok * rate.output) / 1e6) * GW_PLATFORM_FEE_FACTOR, GW_MIN_PAYMENT_USD) + txFee;
+  return Math.ceil(usd * 1e6 - 1e-6) / 1e6;
+}
+
+const urlImage = (i: number) => ({ type: "image_url", image_url: { url: `https://example.com/photos/product-${i}.jpg` } });
+// ~300 KB of base64: the gateway prices it like any other image.
+const base64Image = { type: "image_url", image_url: { url: `data:image/png;base64,${"iVBORw0KGgo".repeat(28_000)}` } };
+const visionArgs = (model: string, images: unknown[]) => ({
+  message: "Which is best?",
+  model,
+  max_tokens: 1024,
+  temperature: 1,
+  messages: [{ role: "user", content: [{ type: "text", text: "Compare these product photos." }, ...images] }],
+});
+
+for (const model of ["anthropic/claude-opus-5", "anthropic/claude-sonnet-5"]) {
+  for (const n of [1, 4, 6, 10]) {
+    // Base: claude-* goes native (/v1/messages, AnthropicClient). Solana: the
+    // same ids go through /v1/chat/completions (SolanaLLMClient). Both paths.
+    for (const rail of ["base", "solana"] as const) {
+      const path = rail === "base" ? "native /v1/messages" : "compat /v1/chat/completions";
+      test(`${rail} · ${model} with ${n} image${n > 1 ? "s" : ""} (${path}): the gateway's quote is inside the reserve, signed and paid once`, async () => {
+        wallet.setChain(rail);
+        quoteFromBody = gwChatQuote;
+        const { call, budget } = harness(registerChatTool as Register);
+        const res = await call(visionArgs(model, Array.from({ length: n }, (_, i) => urlImage(i))));
+        const out = textOf(res);
+        assert.equal(issued.length, 1, out);
+        const { url, usd, reservedUsd } = issued[0];
+        assert.ok(new URL(url).pathname.endsWith(rail === "base" ? "/v1/messages" : "/v1/chat/completions"), url);
+        assert.ok(usd <= reservedUsd + 1e-9, `the gateway quotes $${usd} but the reserve is $${reservedUsd} — images are under-sized`);
+        assert.notEqual(res.isError, true, out);
+        assert.equal(seen.paid.length, 1, out);
+        assert.ok(budget.spent > 0);
+      });
+    }
+  }
+}
+
+test("base64 images are priced like the gateway prices them — not at their byte length", async () => {
+  wallet.setChain("base");
+  quoteFromBody = gwChatQuote;
+  // A $0.10 session: two 300 KB base64 images used to reserve ~300K input
+  // tokens (and a long-context step) and the gate refused a ~$0.05 call.
+  const { call, budget } = harness(registerChatTool as Register, 0.1);
+  const res = await call(visionArgs("anthropic/claude-opus-5", [base64Image, base64Image]));
+  const out = textOf(res);
+  assert.notEqual(res.isError, true, out);
+  assert.equal(issued.length, 1, out);
+  assert.ok(issued[0].usd <= issued[0].reservedUsd + 1e-9, `quote $${issued[0].usd} vs reserve $${issued[0].reservedUsd}`);
+  assert.ok(issued[0].reservedUsd < 0.1, `reserve $${issued[0].reservedUsd} — sized at the bytes, not the gateway's per-image count`);
+  assert.ok(budget.spent > 0);
+});
+
+test("promptQuoteChars never counts fewer input tokens than the gateway's estimator, text or images, any size", async () => {
+  const { promptQuoteChars } = await import("../src/tools/chat.js");
+  const { GATEWAY_CHARS_PER_TOKEN } = await import("../src/utils/constants.js");
+  for (const len of [0, 1, 2, 3, 7, 30, 99, 250, 1001, 4096, 25_000, 100_000]) {
+    for (const images of [0, 1, 3, 10]) {
+      for (const system of [undefined, "Be terse."]) {
+        const text = "x".repeat(len);
+        const history = [{ role: "user", content: [{ type: "text", text }, ...Array.from({ length: images }, (_, i) => urlImage(i))] }];
+        const ours = Math.ceil(promptQuoteChars("Which is best?", system, history) / GATEWAY_CHARS_PER_TOKEN);
+        const body = { messages: [...(system ? [{ role: "system", content: system }] : []), ...history, { role: "user", content: "Which is best?" }] };
+        const gw = gwCompatInputTokens(body);
+        assert.ok(ours >= gw, `len=${len} images=${images} system=${!!system}: reserve counts ${ours} tokens, the gateway ${gw}`);
+        // ...and not wildly more: the image term is the gateway's own number.
+        assert.ok(ours - gw <= Math.ceil(len * 0.03) + 10, `len=${len} images=${images}: over-counts by ${ours - gw}`);
+      }
+    }
+  }
+});
+
+// --------------------------------- the SDK's "paid-or-in-doubt" tag ----
+//
+// On Solana a 402 to the PAID request is tagged paid-or-in-doubt by the SDK
+// (SolanaLLMClient.assertPaid): the gateway may have broadcast the transfer
+// before refusing. Honoured like a replay — booked, no retry, no fallback.
+
+test("solana · search: a post-payment 402 the SDK tags in doubt is booked as a precaution and says MAY", async () => {
+  wallet.setChain("solana");
+  quoteFor = (r) => r;
+  paidResponse = () => Response.json({ error: "settlement_failed", message: "Settlement failed" }, { status: 402 });
+  const { call, budget } = harness(registerSearchTool as Register);
+  const res = await call({ body: { query: "fed" } });
+  const out = textOf(res);
+  assert.equal(res.isError, true);
+  assert.equal(seen.paid.length, 1, out);
+  assert.match(out, /MAY have gone through/, out);
+  assert.match(out, /booked against your budget as a precaution/, out);
+  assert.doesNotMatch(out, /needs funding|Send USDC/, out);
+  assert.ok(budget.spent > 0, "in doubt is booked, not $0");
+});
+
+test("solana · chat routing: a post-payment 402 the SDK tags in doubt stops the loop — no second model is paid", async () => {
+  wallet.setChain("solana");
+  quoteFor = (r) => r;
+  paidResponse = () => Response.json({ error: "settlement_failed", message: "Settlement failed" }, { status: 402 });
+  const { call, budget } = harness(registerChatTool as Register);
+  const res = await call({ message: "hi", mode: "cheap", max_tokens: 1024, temperature: 1 });
+  const out = textOf(res);
+  assert.equal(res.isError, true);
+  assert.equal(seen.paid.length, 1, `exactly one payment, no fallback:\n${out}`);
+  assert.match(out, /MAY have/, out);
+  assert.ok(budget.spent > 0, out);
 });

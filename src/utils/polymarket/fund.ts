@@ -66,7 +66,8 @@ const FUND_GUIDANCE =
  */
 export function isDefiniteFundRejection(err: unknown): boolean {
   const sdk = classifySdkPaymentError(err);
-  if (sdk) return sdk.kind === "spend_limit" || sdk.kind === "rejected";
+  // A refusal the SDK itself tagged paid-or-in-doubt proves nothing either.
+  if (sdk) return sdk.kind === "spend_limit" || (sdk.kind === "rejected" && !sdk.inDoubt);
   const e = err as { statusCode?: unknown } | undefined;
   return typeof e?.statusCode === "number" && e.statusCode >= 400 && e.statusCode < 500;
 }

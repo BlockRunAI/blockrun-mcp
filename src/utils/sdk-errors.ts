@@ -86,7 +86,18 @@ export interface ReplayRefusal {
 
 export interface PaymentRejection {
   kind: "rejected";
+  /**
+   * The SDK tagged the refusal "paid-or-in-doubt": the payment had been SENT
+   * and the SDK cannot rule out that it settled. SolanaLLMClient.assertPaid
+   * tags every post-payment 402 that is not a safe stale-blockhash retry (the
+   * gateway may have broadcast the transaction before refusing), and a
+   * finished Solana job's poll payment is tagged the same way. Untagged, or
+   * tagged "unpaid": the gateway refused it before anything could settle.
+   */
+  inDoubt: boolean;
   statusCode?: number;
+  /** The gateway's reason, as the SDK put it in the message. */
+  message: string;
 }
 
 export type SdkPaymentError = SpendLimitRefusal | RedirectRefusal | ReplayRefusal | PaymentRejection;
@@ -136,7 +147,8 @@ function asReplay(e: Record<string, unknown>): ReplayRefusal | null {
  *                     send may have been charged; signing again can charge
  *                     twice.
  *   rejected          any other refused payment (the plain PaymentError):
- *                     the gateway's reason is in the message.
+ *                     the gateway's reason is in the message. In doubt when
+ *                     the SDK tagged it "paid-or-in-doubt" (`inDoubt`).
  *
  * Order matters: every subclass is also a PaymentError, so the plain case is
  * only reached when no subclass matched anywhere in the chain.
@@ -149,7 +161,14 @@ export function classifySdkPaymentError(err: unknown): SdkPaymentError | null {
   }
   for (const e of chain) {
     if (e.name === "PaymentError") {
-      return { kind: "rejected", ...(typeof e.statusCode === "number" ? { statusCode: e.statusCode } : {}) };
+      // The tag may sit on the PaymentError itself or on an error wrapping it.
+      const inDoubt = chain.some((x) => sdkRetryDisposition(x) === "paid-or-in-doubt");
+      return {
+        kind: "rejected",
+        inDoubt,
+        message: typeof e.message === "string" ? e.message : "",
+        ...(typeof e.statusCode === "number" ? { statusCode: e.statusCode } : {}),
+      };
     }
   }
   return null;
@@ -162,13 +181,13 @@ export function isSpendLimitRefusal(err: unknown): boolean {
 
 /**
  * True when the error says a payment that MAY have settled was already sent:
- * a replayed authorization, or a refused redirect on a request that carried
- * the payment. No caller may retry, or fall back to another paid attempt, on
- * one of these.
+ * a replayed authorization, a refused redirect on a request that carried the
+ * payment, or any refused payment the SDK itself tagged "paid-or-in-doubt".
+ * No caller may retry, or fall back to another paid attempt, on one of these.
  */
 export function isSdkPaymentInDoubt(err: unknown): boolean {
   const c = classifySdkPaymentError(err);
-  return c?.kind === "replay" || (c?.kind === "redirect_refused" && c.inDoubt);
+  return c?.kind === "replay" || ((c?.kind === "redirect_refused" || c?.kind === "rejected") && c.inDoubt);
 }
 
 // Micro-dollar precision: these are signed amounts, and rounding $2.645 to
@@ -190,11 +209,19 @@ export function sdkPaymentErrorText(err: unknown): string | null {
   if (!c) return null;
   switch (c.kind) {
     case "spend_limit":
+      // Says what the ceiling IS and how to move it. It used to blame a
+      // gateway reprice or a substituted model and point at another model,
+      // which sent agents hunting for a different model when the cause was
+      // this call's own ceiling — a tight budget, or an estimate that missed
+      // part of the request.
       return (
-        `Error: the gateway asked ${usd(c.quotedUsd)} for this call, more than the ${usd(c.limitUsd)} this server lets it sign ` +
-        `(the call's estimate plus the quote tolerance, capped by any remaining budget). Refused before signing — nothing was signed or sent, ` +
-        `and nothing was charged. A quote this far above the estimate means the gateway repriced the endpoint or substituted a different ` +
-        `model or service; retrying will get the same quote. Check the price with blockrun_models, or pick another model or endpoint.`
+        `Error: refused before signing — the gateway quoted ${usd(c.quotedUsd)} for this call, above this call's spending ceiling of ` +
+        `${usd(c.limitUsd)}. Nothing was signed or sent, and nothing was charged. The ceiling is this call's cost estimate plus a ` +
+        `tolerance (50%, or $0.02 on small calls), lowered to whatever your budget has left. If the budget is what limited it, raising ` +
+        `it lets the same call through: check blockrun_wallet action:"report", then action:"budget" budget_action:"set" ` +
+        `budget_amount:<USD> — or action:"delegate" agent_id:<id> agent_limit:<USD> for a delegated agent (BLOCKRUN_BUDGET_LIMIT, ` +
+        `when the operator set it, is a ceiling this session cannot raise). If the budget has room, the quote is above what this ` +
+        `server estimates for this exact request, and repeating it will be refused the same way — report the quote.`
       );
     case "redirect_refused": {
       const where = c.location ? ` to ${c.location}` : "";
@@ -222,6 +249,12 @@ export function sdkPaymentErrorText(err: unknown): string | null {
         `wallet's recent transactions: a retry signs a NEW payment and pays again if the first one settled.`
       );
     case "rejected":
-      return null;
+      if (!c.inDoubt) return null;
+      return (
+        `Error: the gateway refused the payment AFTER it was sent (${c.message || "no reason given"}), and the SDK marks this ` +
+        `refusal as possibly settled: on Solana the transaction may already have been broadcast before the refusal. So the charge ` +
+        `MAY have gone through. Do not retry, and do not switch to another model or endpoint for this call: check blockrun_wallet ` +
+        `action:"report" and the wallet's recent transactions first — a retry signs a NEW payment.`
+      );
   }
 }

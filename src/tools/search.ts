@@ -9,9 +9,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
 import { reserveBudget, recordSpending, recordActualSpend } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { asStructuredContent, coerceBody } from "../utils/body.js";
-import { buildClient } from "../utils/wallet.js";
+import { buildClient, getChain } from "../utils/wallet.js";
+import { isApiKeyMode } from "../utils/auth.js";
 import { ledgerFallback, rawPost, type RawClient } from "../utils/raw-call.js";
 import { formatError } from "../utils/errors.js";
 import { withTxFee } from "../utils/tx-fee.js";
@@ -29,8 +31,31 @@ import type { BudgetState } from "../types.js";
 // a 50-source call 16x, blocking searches a budget could afford.
 const SEARCH_BASE_USD = 0.08;
 
-export function estimateSearchCost(_body?: unknown): number {
-  return withTxFee(SEARCH_BASE_USD);
+// ARC NEVER TOOK THE FLAT PRICE. arc.blockrun.ai still quotes the old per-source
+// rate: $0.025 x 1.05 per requested source, rounded up to 4dp, + its $0.001 fee
+// (unpaid 402s, 2026-12-02: max_results 10 -> 263500, 20 -> 526000 micro-USDC,
+// "Grok Live Search: … (10 sources)"). The flat reserve was 3x short there, and
+// since the reserve also bounds what the SDK may sign (utils/budget.ts,
+// maxCostPerCallFor), every Arc search was refused unsigned. So on Arc the
+// reserve is the per-source charge again, with the reserve's $0.002 fee.
+// verify:prices probes Arc for exactly this; drop the branch when Arc goes flat.
+const ARC_SEARCH_MICRO_PER_SOURCE = 26_250; // $0.025 x 1.05, exact in micro-dollars
+const ARC_SEARCH_MICRO_QUANTUM = 100; // the gateway rounds the base UP to 4dp
+const SEARCH_DEFAULT_MAX_RESULTS = 10; // the gateway's default
+const SEARCH_MAX_RESULTS_CAP = 50;
+
+/**
+ * The reserve for one search on `rail` (default: the flat Base/Solana/account
+ * price). On Arc it follows `body.max_results` (1-50, default 10).
+ */
+export function estimateSearchCost(body?: unknown, rail?: string): number {
+  if (rail !== "arc") return withTxFee(SEARCH_BASE_USD);
+  const asked = (body as { max_results?: unknown } | null | undefined)?.max_results;
+  const n = typeof asked === "number" && Number.isFinite(asked)
+    ? Math.min(SEARCH_MAX_RESULTS_CAP, Math.max(1, Math.ceil(asked)))
+    : SEARCH_DEFAULT_MAX_RESULTS;
+  const baseMicro = Math.ceil((ARC_SEARCH_MICRO_PER_SOURCE * n) / ARC_SEARCH_MICRO_QUANTUM) * ARC_SEARCH_MICRO_QUANTUM;
+  return withTxFee(baseMicro / 1e6);
 }
 
 // The gateway's `sources` enum. X/Twitter was dropped upstream on 2026-07-05
@@ -96,7 +121,8 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
         if (badSource) {
           return { content: [{ type: "text", text: formatError(badSource) }], isError: true };
         }
-        const estimatedCost = estimateSearchCost(body);
+        // The rail decides the price: Arc still bills per source (above).
+        const estimatedCost = estimateSearchCost(body, isApiKeyMode() ? "account" : getChain());
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {
@@ -117,7 +143,7 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const client = buildClient(gate.maxCostPerCall()) as unknown as RawClient;
+          const client = buildClient(signingCeiling(gate)) as unknown as RawClient;
           const endpoint = cleanPath ? `/v1/search/${cleanPath}` : "/v1/search";
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawPost(client, endpoint, body ?? {});

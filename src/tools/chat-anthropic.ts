@@ -18,7 +18,13 @@ import { extractErrorMessage, formatError, formatThrown } from "../utils/errors.
 import { recordActualSpend } from "../utils/budget.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { OBSERVED_GATEWAY_TX_FEE_USD } from "../utils/tx-fee.js";
-import { CHAT_PLATFORM_FEE_FACTOR, CHAT_PRICE_PER_MTOKEN, GATEWAY_CHARS_PER_TOKEN_OBSERVED } from "../utils/constants.js";
+import {
+  CHAT_PLATFORM_FEE_FACTOR,
+  CHAT_PRICE_PER_MTOKEN,
+  GATEWAY_CHARS_PER_TOKEN_OBSERVED,
+  GATEWAY_IMAGE_QUOTE_TOKENS,
+  GATEWAY_INPUT_TOKEN_BUFFER,
+} from "../utils/constants.js";
 import { AcceptedThenFailedError, settlementOnThrow, settledCostFromHeaders, settlementTxFromHeaders } from "../utils/chat-stream.js";
 import type { BudgetState } from "../types.js";
 
@@ -448,13 +454,23 @@ export async function handleAnthropicNative(args: AnthropicNativeArgs): Promise<
   }
 
   // Everything the gateway will count as prompt: the system block plus every
-  // message body, measured the same way promptCharSize does for the OpenAI-compat
-  // paths. Used only to reconstruct the settled charge below.
+  // message body. Used only to reconstruct the settled charge below (the
+  // reserve and the signing ceiling come from chat.ts's promptQuoteChars).
+  // An image block is quoted at a fixed GATEWAY_IMAGE_QUOTE_TOKENS x the 1.2
+  // buffer (blockrun quote-input-coverage.ts) — whatever its source — so it is
+  // counted as that many tokens at the observed chars/token, not as its JSON:
+  // a URL image used to book ~40 tokens of the ~1,200 quoted, and a base64 one
+  // its whole length.
+  const imageLedgerChars = GATEWAY_IMAGE_QUOTE_TOKENS * GATEWAY_INPUT_TOKEN_BUFFER * GATEWAY_CHARS_PER_TOKEN_OBSERVED;
+  const blockChars = (content: unknown): number => {
+    if (typeof content === "string") return content.length;
+    if (!Array.isArray(content)) return JSON.stringify(content ?? "").length;
+    return (content as Array<{ type?: unknown; text?: unknown }>).reduce((n, b) =>
+      n + (b?.type === "image" ? imageLedgerChars : b?.type === "text" && typeof b.text === "string" ? b.text.length : JSON.stringify(b ?? "").length), 0);
+  };
   const anthropicPromptChars =
     (systemParts.join("\n\n").length) +
-    apiMessages.reduce((n: number, m: { content: unknown }) => n + (typeof m.content === "string"
-      ? m.content.length
-      : JSON.stringify(m.content ?? "").length), 0);
+    apiMessages.reduce((n: number, m: { content: unknown }) => n + blockChars(m.content), 0);
 
   const params: Anthropic.MessageStreamParams = {
     model,

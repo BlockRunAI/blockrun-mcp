@@ -132,3 +132,31 @@ test("every @blockrun/llm client constructed in src/ carries maxCostPerCall", as
   const wallet = fs.readFileSync(path.join(root, "utils/wallet.ts"), "utf8");
   assert.match(wallet, /function evmClientOptions\(maxCostPerCall: number,/, "evmClientOptions takes the ceiling first, and requires it");
 });
+
+// The account rail signs nothing — no x402, and the SDK ignores the option —
+// so asking for the ceiling there must not HOLD budget headroom that
+// concurrent calls could otherwise reserve.
+test("account rail: signingCeiling never asks the reservation, so no headroom is held", async () => {
+  const auth = await import("../src/utils/auth.js");
+  const { signingCeiling } = await import("../src/utils/signing-ceiling.js");
+  const saved = process.env.BLOCKRUN_API_KEY;
+  process.env.BLOCKRUN_API_KEY = "brk_live_H4OzmQQDX09FElTg06Gv3Wh7i6C5jIozzVH0QBW5";
+  auth.resetAuthCache();
+  try {
+    const b = ledger(1.0);
+    const a = reserveBudget(b, undefined, 0.4);
+    let asked = 0;
+    assert.equal(signingCeiling({ maxCostPerCall: () => { asked++; return a.maxCostPerCall(); } }), MIN_MAX_COST_PER_CALL_USD);
+    assert.equal(asked, 0, "the account rail must not take the hold");
+    assert.equal(reserveBudget(b, undefined, 0.6).allowed, true, "the $0.60 left is still all reservable");
+  } finally {
+    if (saved === undefined) Reflect.deleteProperty(process.env, "BLOCKRUN_API_KEY");
+    else process.env.BLOCKRUN_API_KEY = saved;
+    auth.resetAuthCache();
+  }
+  // And on a wallet rail it is the reservation's own ceiling, hold included.
+  const b = ledger(1.0);
+  const a = reserveBudget(b, undefined, 0.4);
+  assert.equal(signingCeiling(a), 0.6);
+  assert.equal(reserveBudget(b, undefined, 0.6).allowed, false, "the wallet rail holds the headroom");
+});

@@ -4,6 +4,7 @@ import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
 import { PaymentError } from "@blockrun/llm";
 import { BudgetExceededError, assertQuoteNearEstimate, reReserveIfHigher, recordActualSpend, reserveBudget } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, isExplicitlyUncharged } from "../utils/errors.js";
 import { classifySdkPaymentError, isSdkPaymentInDoubt, sdkPaymentErrorText } from "../utils/sdk-errors.js";
@@ -675,11 +676,11 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // direction, and the gateway answers the probe in well under a
             // second, so it is a far narrower window than the render.
             // A fresh client carrying this call's signing ceiling
-            // (gate.maxCostPerCall(), utils/budget.ts): the SDK reads the 402
+            // (signingCeiling(gate), utils/signing-ceiling.ts): the SDK reads the 402
             // and signs it, so without one a quote far above estimateCost was
             // paid and booked at observedUsd. Now it is refused unsigned
             // (SpendLimitError), like the Solana branch's assertQuoteNearEstimate.
-            const imageClient = getImageClient(gate.maxCostPerCall());
+            const imageClient = getImageClient(signingCeiling(gate));
             const response = await sendPaid(paid, () => action === "edit"
               ? imageClient.edit(prompt, normalizedImage!, {
                   model: selectedModel,
@@ -771,7 +772,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // And the in-flight tracker reads the replay's 402 / the redirect's
         // 3xx as an answer, so it would not book the in-doubt ones either.
         const sdk = classifySdkPaymentError(err);
-        if (sdk && sdk.kind !== "rejected") {
+        if (sdk && (sdk.kind !== "rejected" || sdk.inDoubt)) {
           const text = sdkPaymentErrorText(err) ?? formatError(errMsg);
           if (!isSdkPaymentInDoubt(err)) return { content: [{ type: "text", text }], isError: true };
           // Booked at what the Base success path books (ledgerFallback of the

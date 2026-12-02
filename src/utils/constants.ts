@@ -839,6 +839,50 @@ export const GATEWAY_CHARS_PER_TOKEN = 2;
  */
 export const GATEWAY_CHARS_PER_TOKEN_OBSERVED = 2.08;
 
+// ---------------------------------------------------------------------------
+// Images and per-message overhead, as the GATEWAY quotes them
+// ---------------------------------------------------------------------------
+//
+// The gateway does not price an image by its bytes. Both chat routes count
+// each image as a fixed 1,000 tokens:
+//   - /v1/chat/completions puts a 2,500-character placeholder in the prompt
+//     per image_url part, at its 2.5 chars/token (blockrun src/app/api/v1/chat/
+//     completions/route.ts, messagesForTokenEstimate);
+//   - /v1/messages adds IMAGE_QUOTE_TOKENS = 1,000 per image block (blockrun
+//     src/lib/quote-input-coverage.ts, estimateAnthropicInputTokens);
+// and both then apply estimateInputTokens' 1.2 buffer and its 10 tokens of
+// overhead per message (blockrun src/lib/chat-quote.ts).
+//
+// This server used to size an image at JSON.stringify(part).length — about 80
+// characters for a URL, so ~40 tokens against the gateway's 1,200 — and a
+// base64 image at its full length (~150K tokens for 300 KB). Harmless while
+// the reserve only gated; since the reserve also bounds what the SDK may sign
+// (utils/budget.ts, maxCostPerCallFor), claude-opus-5 with four URL images
+// was refused unsigned. These mirror the gateway's numbers; move them with it.
+
+/** Tokens the gateway quotes per image, on both chat routes. */
+export const GATEWAY_IMAGE_QUOTE_TOKENS = 1000;
+/** estimateInputTokens' safety buffer, applied to text and images alike. */
+export const GATEWAY_INPUT_TOKEN_BUFFER = 1.2;
+/** estimateInputTokens' per-message overhead (role markers, separators), before the buffer. */
+export const GATEWAY_MESSAGE_OVERHEAD_TOKENS = 10;
+
+/**
+ * One image in the RESERVE's units — characters at GATEWAY_CHARS_PER_TOKEN —
+ * so the reserve counts it as the 1,200 tokens the gateway quotes: 2,400.
+ */
+export const IMAGE_QUOTE_RESERVE_CHARS =
+  GATEWAY_IMAGE_QUOTE_TOKENS * GATEWAY_INPUT_TOKEN_BUFFER * GATEWAY_CHARS_PER_TOKEN;
+
+/**
+ * One message's overhead in the reserve's units: the 12 buffered tokens
+ * (24 characters at 2 chars/token). The `role: ` prefix and the newline the
+ * gateway joins messages with are counted per message on top (see
+ * promptQuoteChars in tools/chat.ts).
+ */
+export const MESSAGE_OVERHEAD_RESERVE_CHARS =
+  GATEWAY_MESSAGE_OVERHEAD_TOKENS * GATEWAY_INPUT_TOKEN_BUFFER * GATEWAY_CHARS_PER_TOKEN;
+
 /**
  * The most expensive model each tier can settle at. Derived, not hand-written,
  * so adding a model to a tier cannot leave the gate reserving the old maximum.

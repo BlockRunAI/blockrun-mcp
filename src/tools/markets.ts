@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { asStructuredContent, coerceBody } from "../utils/body.js";
 import { buildClient } from "../utils/wallet.js";
@@ -139,7 +140,7 @@ Pass query params via 'params' (GET) — a '?' in 'path' is refused before payme
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const llm = buildClient(gate.maxCostPerCall()) as unknown as RawClient;
+          const llm = buildClient(signingCeiling(gate)) as unknown as RawClient;
           const endpoint = `/v1/pm/${path}`;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = body !== undefined

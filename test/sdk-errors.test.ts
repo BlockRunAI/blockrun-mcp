@@ -194,3 +194,63 @@ test("polymarket fund: which refusals prove the deposit was never forwarded", as
   assert.equal(isDefiniteFundRejection(redirect(true)), false);
   assert.equal(isDefiniteFundRejection(new APIError("API error after payment: 502", 502)), false);
 });
+
+// The SDK's own "paid-or-in-doubt" tag on a PLAIN PaymentError. SolanaLLMClient
+// tags every post-payment 402 that is not a safe stale-blockhash retry: the
+// gateway may have broadcast the transaction before it refused. That is the
+// SDK saying the payment may have settled, and it is honoured like a replay.
+test("a real SolanaLLMClient post-payment 402 is tagged paid-or-in-doubt, and read as in doubt everywhere", async () => {
+  const { SolanaLLMClient } = await import("@blockrun/llm");
+  const { Keypair } = await import("@solana/web3.js");
+  const bs58 = (await import("bs58")).default;
+  const saved = globalThis.fetch;
+  let paidSends = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const u = new URL(url);
+    if (u.hostname !== "sol.blockrun.ai" || u.pathname.includes("/solana/rpc")) throw new TypeError(`network is blocked in this test: ${url}`);
+    if (new Headers(init?.headers).has("payment-signature")) {
+      paidSends++;
+      return Response.json({ error: "insufficient_funds", message: "Settlement failed" }, { status: 402 });
+    }
+    const body = {
+      x402Version: 2,
+      accepts: [{
+        scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: "1000",
+        asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", payTo: "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin", maxTimeoutSeconds: 300,
+        extra: { feePayer: "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k", recentBlockhash: "8mVGLhExXZw2yaxvbQUc4cXV9yr1fdMYpBDEUm1mQEJw" },
+      }],
+    };
+    return new Response(JSON.stringify(body), { status: 402, headers: { "payment-required": Buffer.from(JSON.stringify(body)).toString("base64") } });
+  }) as typeof fetch;
+  try {
+    const client = new SolanaLLMClient({ privateKey: bs58.encode(Keypair.generate().secretKey), maxCostPerCall: 0.01 });
+    const raw = client as unknown as { requestWithPaymentRaw: (endpoint: string, body: unknown) => Promise<unknown> };
+    const err = await raw.requestWithPaymentRaw("/v1/search", { query: "q" }).then(() => null, (e: unknown) => e);
+    assert.equal(paidSends, 1, "the payment WAS sent");
+    assert.ok(err instanceof PaymentError, String(err));
+    assert.equal((err as Error).name, "PaymentError", "a plain refusal, not a subclass");
+    assert.equal(retryDisposition(err), "paid-or-in-doubt", "the SDK's own verdict");
+
+    const c = classifySdkPaymentError(err);
+    assert.equal(c?.kind, "rejected");
+    assert.equal((c as { inDoubt: boolean }).inDoubt, true);
+    assert.equal(isSdkPaymentInDoubt(err), true);
+    assert.equal(settlementOnThrow(err, { rail: "wallet", estimateUsd: 0.05 }), "unknown", "book it, never fall back");
+    assert.equal(settlementOnThrow(wrapped(err), { rail: "wallet", estimateUsd: 0.05, transparentPayment: true }), "unknown");
+    const text = sdkPaymentErrorText(err)!;
+    assert.match(text, /MAY have gone through/);
+    assert.match(text, /insufficient_funds/);
+    assert.match(text, /Do not retry/);
+    const { isDefiniteFundRejection } = await import("../src/utils/polymarket/fund.js");
+    assert.equal(isDefiniteFundRejection(err), false);
+
+    // Untagged — the same class and message with no disposition — stays "none".
+    const plain = new PaymentError((err as Error).message);
+    assert.equal(isSdkPaymentInDoubt(plain), false);
+    assert.equal(settlementOnThrow(plain, { rail: "wallet", estimateUsd: 0.05 }), "none");
+    assert.equal(sdkPaymentErrorText(plain), null);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});

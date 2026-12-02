@@ -8,6 +8,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
 import { reserveBudget, recordSpending, recordActualSpend } from "../utils/budget.js";
+import { signingCeiling } from "../utils/signing-ceiling.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { asStructuredContent, coerceBody } from "../utils/body.js";
@@ -240,7 +241,7 @@ Full pricing tables + GPU details in the \`modal\` skill.`,
           if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
           // Dedicated client whose timeout covers a long synchronous exec, without
           // lengthening the 60s timeout the shared getClient() gives every other tool.
-          const client = buildClientWithTimeout(modalTimeoutMs(body), gate.maxCostPerCall()) as unknown as RawClient;
+          const client = buildClientWithTimeout(modalTimeoutMs(body), signingCeiling(gate)) as unknown as RawClient;
           const endpoint = `/v1/modal/${cleanPath}`;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawPost(client, endpoint, body ?? {});

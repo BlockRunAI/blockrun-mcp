@@ -575,12 +575,15 @@ export function settlementOnThrow(
   //     In doubt, the same as a replay. On the unpaid probe it is "none".
   //   - any other PaymentError: the gateway refused the payment (its reason is
   //     in the message since 4.1, "Payment rejected by gateway: …"). "none",
-  //     as before; the old sentence is still matched below for this repo's own
-  //     Solana helper, which writes it.
+  //     as before — UNLESS the SDK tagged it "paid-or-in-doubt" (Solana's
+  //     post-payment 402, a finished job's poll payment): then it is the
+  //     SDK's own word that the payment may have settled, and it is treated
+  //     like a replay. The old sentence is still matched below for this
+  //     repo's own Solana helper, which writes it.
   const sdk = classifySdkPaymentError(error);
   if (sdk) {
     if (sdk.kind === "replay") return "unknown";
-    if (sdk.kind === "redirect_refused") return sdk.inDoubt ? "unknown" : "none";
+    if (sdk.kind === "redirect_refused" || sdk.kind === "rejected") return sdk.inDoubt ? "unknown" : "none";
     return "none";
   }
 
