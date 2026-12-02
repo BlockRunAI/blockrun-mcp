@@ -24,16 +24,22 @@
 //     budget gate and the BLOCKRUN_CONFIRM_SPEND dialog — the start of the
 //     paid phase. A body that returns before that (bad input, budget refusal,
 //     a declined confirm) is answered directly and nothing is registered.
-//   - From begin() the call waits up to `wait_seconds` (default 50, under the
-//     ~60s client timeout). Finished inside the window: the result is returned
-//     unchanged. Not finished: a non-error "pending" result with the handle,
-//     and the task keeps running on its own deadlines. Nothing is ever aborted
-//     because the window ended.
+//   - The call returns within `wait_seconds` (default 50, under the ~60s
+//     client timeout) of its OWN START — validation, DNS checks and the
+//     confirm dialog all count, because the client's timeout counts them. A
+//     window already spent by begin() answers "pending" at once: the job is
+//     registered by then, so the handle exists. Finished inside the window:
+//     the result is returned unchanged. Not finished: a non-error "pending"
+//     result with the handle, and the task keeps running on its own
+//     deadlines. Nothing is ever aborted because the window ended.
 //   - blockrun_jobs reads the task: the stored result once it finishes, or
 //     another bounded wait. Reading never polls the gateway, signs or books.
 //
 // Jobs live in memory, so a restarted server forgets them. Running jobs are
-// never evicted; finished ones beyond MAX_FINISHED_JOBS are, oldest first.
+// never evicted. Beyond MAX_FINISHED_JOBS finished jobs, the ones whose
+// result was already collected go first, oldest finish first; a finished job
+// nobody has collected (possibly a paid one) is evicted only past the hard
+// ceiling MAX_FINISHED_JOBS_HARD, so memory stays bounded.
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { AsyncJobProgress } from "./poll.js";
 
@@ -46,12 +52,14 @@ export const DEFAULT_JOB_WAIT_SECONDS = 50;
 export const MAX_JOB_WAIT_SECONDS = 900;
 /** Finished jobs kept for retrieval; running jobs are never evicted. */
 export const MAX_FINISHED_JOBS = 50;
+/** Hard ceiling on finished jobs, uncollected ones included. */
+export const MAX_FINISHED_JOBS_HARD = 200;
 
 /** What the handler body tells the registry. Observation only — see the module comment. */
 export interface JobControl {
   /**
    * The paid phase starts here: after validation, the budget gate and the
-   * spend-confirm dialog. Registers the job and starts the wait clock.
+   * spend-confirm dialog. Registers the job, so a pending answer has a handle.
    * Idempotent.
    */
   begin(info: { model: string; rail: JobRail; estimateUsd: number }): void;
@@ -75,7 +83,11 @@ export interface JobSnapshot {
   chargedAtSubmit?: boolean;
   /** Sum of what the body booked; null until it books anything. */
   bookedUsd: number | null;
-  /** True once the final result has been handed to a caller (the tool call or blockrun_jobs). */
+  /**
+   * True once the final result was returned to a caller (the tool call or
+   * blockrun_jobs) whose request was still live — not one the client had
+   * already abandoned (its abort signal fired).
+   */
   delivered: boolean;
   result?: CallToolResult;
 }
@@ -83,6 +95,8 @@ export interface JobSnapshot {
 interface JobRecord extends JobSnapshot {
   /** Resolves with the final result. Never rejects. */
   done: Promise<CallToolResult>;
+  /** Order in which jobs finished (monotonic; the eviction order). */
+  finishSeq?: number;
 }
 
 const TOOL_NOUN: Record<JobTool, { what: string; noun: string }> = {
@@ -136,12 +150,16 @@ export function pendingMoneyStatement(job: Pick<JobSnapshot, "tool" | "rail" | "
   }
   const reserved = ` ~$${job.estimateUsd.toFixed(4)} stays reserved against your budget until the job ends.`;
   const named = job.gatewayJobId ? ` (gateway job ${job.gatewayJobId})` : "";
+  // Not "a failed job is not charged" flat: a paid poll (Base/Arc) or a
+  // signed Solana delivery payment can be in flight at any moment, and the
+  // final result is what classifies it.
+  const failedJob = "A failed job is not charged unless a paid request was already in flight; the final result will say which.";
   switch (job.rail) {
     case "base":
     case "arc": {
       const chain = job.rail === "arc" ? "Arc" : "Base";
       const inline = job.tool === "blockrun_music" ? ", or answers its paid submit with the finished track inline" : "";
-      return `No charge has been observed yet. On ${chain} the payment settles only when the gateway answers one of this background job's polls with the finished ${noun}${inline}; if the job fails, it is not charged.${reserved}`;
+      return `No charge has been observed yet. On ${chain} the payment settles only when the gateway answers one of this background job's polls with the finished ${noun}${inline}. ${failedJob}${reserved}`;
     }
     case "solana":
       if (job.chargedAtSubmit === true) {
@@ -151,7 +169,7 @@ export function pendingMoneyStatement(job: Pick<JobSnapshot, "tool" | "rail" | "
         // Video is payment-on-completion on Solana (utils/solana-402.ts): the
         // submit only verifies and enqueues; the one payment is signed when
         // the gateway reports the clip finished, and settles on that poll.
-        return `No charge has been observed yet. On Solana the payment for this job settles only when the gateway reports the finished ${noun} and this background job pays for it; if the job fails, it is not charged.${reserved}`;
+        return `No charge has been observed yet. On Solana the payment for this job settles only when the gateway reports the finished ${noun} and this background job pays for it. ${failedJob}${reserved}`;
       }
       return `The Solana music route settles the payment when the gateway accepts the job, and the gateway's answer to the paid submit has not been observed yet — treat the job as possibly charged already.${reserved}`;
     case "account":
@@ -219,9 +237,12 @@ function escapedFailureResult(tool: JobTool, err: unknown): CallToolResult {
 export class JobRegistry {
   private readonly jobs = new Map<string, JobRecord>();
   private readonly maxFinished: number;
+  private readonly hardMaxFinished: number;
+  private finishCount = 0;
 
-  constructor(opts: { maxFinished?: number } = {}) {
+  constructor(opts: { maxFinished?: number; hardMaxFinished?: number } = {}) {
     this.maxFinished = opts.maxFinished ?? MAX_FINISHED_JOBS;
+    this.hardMaxFinished = Math.max(this.maxFinished, opts.hardMaxFinished ?? MAX_FINISHED_JOBS_HARD);
   }
 
   private newId(): string {
@@ -232,12 +253,36 @@ export class JobRegistry {
     return id;
   }
 
+  /**
+   * By FINISH order, not start order: a long job that finishes after fifty
+   * newer short ones is the newest result, not the oldest. Collected results
+   * go first; an uncollected one — possibly paid for and not yet seen — only
+   * past the hard ceiling.
+   */
   private evict(): void {
-    const finished = [...this.jobs.values()].filter((j) => j.state === "done");
-    // Map iteration is insertion order: the oldest jobs come first.
-    for (let i = 0; i < finished.length - this.maxFinished; i++) {
-      this.jobs.delete(finished[i].id);
+    const finished = [...this.jobs.values()]
+      .filter((j) => j.state === "done")
+      .sort((a, b) => (a.finishSeq ?? 0) - (b.finishSeq ?? 0));
+    let count = finished.length;
+    for (const job of finished) {
+      if (count <= this.maxFinished) break;
+      if (!job.delivered) continue;
+      this.jobs.delete(job.id);
+      count--;
     }
+    for (const job of finished) {
+      if (count <= this.hardMaxFinished) break;
+      if (!this.jobs.has(job.id)) continue;
+      this.jobs.delete(job.id);
+      count--;
+    }
+  }
+
+  /** Mark a result collected only if the request it is returned on is still live. */
+  private deliver(job: JobRecord, signal: AbortSignal | undefined): void {
+    if (signal?.aborted) return;
+    job.delivered = true;
+    this.evict();
   }
 
   /**
@@ -251,7 +296,13 @@ export class JobRegistry {
     waitSeconds: unknown,
     maxWaitSeconds: number,
     body: (job: JobControl) => Promise<CallToolResult>,
+    signal?: AbortSignal,
   ): Promise<CallToolResult> {
+    // The window is measured from HERE, the start of the tool call: the
+    // client's timeout counts validation, DNS checks and the confirm dialog,
+    // so the window has to as well. performance.now(), not Date.now(): a
+    // wall-clock step must not stretch or cut it.
+    const callStartedAt = performance.now();
     let record: JobRecord | undefined;
     let markBegun!: () => void;
     const begun = new Promise<void>((resolve) => {
@@ -301,6 +352,7 @@ export class JobRegistry {
         if (record) {
           record.state = "done";
           record.finishedAt = Date.now();
+          record.finishSeq = ++this.finishCount;
           record.result = result;
           this.evict();
         }
@@ -308,8 +360,8 @@ export class JobRegistry {
         return result;
       });
 
-    // Phase 1: free validation, the budget gate and the confirm dialog. Not
-    // on the wait clock — a human reading a spend dialog is not the job.
+    // Phase 1: free validation, the budget gate and the confirm dialog. On
+    // the clock: the client is waiting through it too.
     const first = await Promise.race([
       task.then((result) => ({ result })),
       begun.then(() => null),
@@ -318,9 +370,11 @@ export class JobRegistry {
 
     // Phase 2: the paid job, against the wait window.
     const job = record!;
-    const result = await within(done, clampWaitSeconds(waitSeconds, maxWaitSeconds) * 1000);
+    const windowMs = clampWaitSeconds(waitSeconds, maxWaitSeconds) * 1000;
+    const remainingMs = Math.max(0, windowMs - (performance.now() - callStartedAt));
+    const result = await within(done, remainingMs);
     if (result) {
-      job.delivered = true;
+      this.deliver(job, signal);
       return result;
     }
     return pendingResult(job);
@@ -331,16 +385,16 @@ export class JobRegistry {
    * (exactly as the tool would have returned it), else a pending result.
    * Safe to call concurrently — every reader awaits the same promise.
    */
-  async read(id: string, waitSeconds: unknown): Promise<CallToolResult | null> {
+  async read(id: string, waitSeconds: unknown, signal?: AbortSignal): Promise<CallToolResult | null> {
     const job = this.jobs.get(id);
     if (!job) return null;
     if (job.state === "done" && job.result) {
-      job.delivered = true;
+      this.deliver(job, signal);
       return job.result;
     }
     const result = await within(job.done, clampWaitSeconds(waitSeconds, MAX_JOB_WAIT_SECONDS) * 1000);
     if (result) {
-      job.delivered = true;
+      this.deliver(job, signal);
       return result;
     }
     return pendingResult(job);
@@ -348,13 +402,13 @@ export class JobRegistry {
 
   /** Snapshot of every job this process still holds, oldest first. */
   list(): JobSnapshot[] {
-    return [...this.jobs.values()].map(({ done: _done, ...snapshot }) => ({ ...snapshot }));
+    return [...this.jobs.values()].map(({ done: _done, finishSeq: _seq, ...snapshot }) => ({ ...snapshot }));
   }
 
   get(id: string): JobSnapshot | undefined {
     const job = this.jobs.get(id);
     if (!job) return undefined;
-    const { done: _done, ...snapshot } = job;
+    const { done: _done, finishSeq: _seq, ...snapshot } = job;
     return { ...snapshot };
   }
 }
@@ -376,6 +430,9 @@ export function jobHandler<A extends { wait_seconds?: number }>(
   tool: JobTool,
   maxWaitSeconds: number,
   body: (args: A, job: JobControl) => Promise<CallToolResult>,
-): (args: A) => Promise<CallToolResult> {
-  return (args) => registry.run(tool, args.wait_seconds, maxWaitSeconds, (job) => body(args, job));
+): (args: A, extra?: { signal?: AbortSignal }) => Promise<CallToolResult> {
+  // extra.signal is the SDK's per-request abort: it fires when the client
+  // cancels or times the call out, and a result returned after that reached
+  // nobody, so it must not count as collected.
+  return (args, extra) => registry.run(tool, args.wait_seconds, maxWaitSeconds, (job) => body(args, job), extra?.signal);
 }

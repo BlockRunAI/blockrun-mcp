@@ -287,9 +287,18 @@ export async function apiKeyAsyncPost(
      * status a poll reports. Never read back; a throw from it is swallowed.
      */
     onProgress?: (progress: AsyncJobProgress) => void;
+    /**
+     * The account API base the caller pinned when its paid phase started.
+     * Omitted: read now. Either way it is read ONCE, with the credential, and
+     * used for the submit and every poll, so a job that outlives a rail or
+     * chain change keeps talking to the gateway that billed it.
+     */
+    apiBase?: string;
   } = {},
 ): Promise<ApiKeyPostResult> {
   const startedAt = Date.now();
+  const apiBase = opts.apiBase ?? getApiBase();
+  const authHeaders = apiAuthHeaders();
   const pollBudgetMs = opts.pollBudgetMs ?? 600_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
   const pollTimeoutMs = opts.pollTimeoutMs ?? 90_000;
@@ -300,10 +309,10 @@ export async function apiKeyAsyncPost(
   let submit: Response;
   try {
     submit = await fetchWithTimeout(
-      `${getApiBase()}${endpoint}`,
+      `${apiBase}${endpoint}`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...apiAuthHeaders() },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify(body),
       },
       opts.submitTimeoutMs ?? 95_000,
@@ -361,7 +370,7 @@ export async function apiKeyAsyncPost(
     );
   }
 
-  const absolutePollUrl = resolveGatewayUrl(pollUrl);
+  const absolutePollUrl = resolveGatewayUrl(pollUrl, apiBase);
   let lastStatus = typeof submitted.status === "string" ? submitted.status : "queued";
   // The gateway accepted the job, and this rail bills on acceptance.
   notifyProgress(opts.onProgress, { jobId, status: lastStatus, chargedAtSubmit: true });
@@ -383,7 +392,7 @@ export async function apiKeyAsyncPost(
     try {
       poll = await fetchWithTimeout(
         absolutePollUrl,
-        { method: "GET", headers: { ...apiAuthHeaders() } },
+        { method: "GET", headers: { ...authHeaders } },
         timeout,
       );
     } catch {

@@ -500,9 +500,14 @@ export function getApiBase(): string {
  * Mirrors ApiKeyAuth.resolveUrl in @blockrun/llm: on the account rail the
  * gateway's `/api` prefix is stripped, and an absolute URL pointing at another
  * origin is refused rather than followed with our credential attached.
+ *
+ * `base` defaults to the gateway the process is on NOW. A job that outlives a
+ * chain switch (blockrun_video / blockrun_music run in the background, see
+ * utils/jobs.ts) passes the base it was submitted to, pinned when its paid
+ * phase started — the switch must not send its payment-signed polls to the
+ * other chain's gateway.
  */
-export function resolveGatewayUrl(pollUrl: string): string {
-  const base = getApiBase();
+export function resolveGatewayUrl(pollUrl: string, base: string = getApiBase()): string {
   if (/^https?:\/\//i.test(pollUrl)) {
     const target = new URL(pollUrl);
     const expected = new URL(base);

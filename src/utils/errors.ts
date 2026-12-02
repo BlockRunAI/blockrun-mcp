@@ -117,8 +117,22 @@ export function hasLabelledServerStatus(message: string): boolean {
  * a tracker (utils/in-flight.ts `paid.outstanding`) or from settlementOnThrow's
  * "unknown" verdict; never guess it.
  */
-export function formatError(message: string, opts?: { altModels?: string; afterPayment?: boolean }): string {
+export function formatError(
+  message: string,
+  opts?: {
+    altModels?: string;
+    afterPayment?: boolean;
+    /**
+     * The rail the call paid on, when the caller pinned it at the start of its
+     * paid phase (a background media job can outlive a chain switch). Omitted:
+     * read the live auth mode and chain, as every other caller does.
+     */
+    rail?: "base" | "arc" | "solana" | "account";
+  },
+): string {
   const msgLower = message.toLowerCase();
+  const accountRail = () => (opts?.rail ? opts.rail === "account" : isApiKeyMode());
+  const walletChain = () => (opts?.rail && opts.rail !== "account" ? opts.rail : getChain());
 
   // Match HTTP status codes as standalone tokens, not substrings — "max 5000
   // characters", "$1.4020", or "$402.50" must not classify as 500/402 errors.
@@ -196,7 +210,7 @@ export function formatError(message: string, opts?: { altModels?: string; afterP
   // billing. A caller that watched the wire can also say so (`afterPayment`).
   const afterPayment = opts?.afterPayment === true ||
     msgLower.includes("api error after payment") ||
-    (isApiKeyMode() && has5xxStatus);
+    (accountRail() && has5xxStatus);
   // No status, no prefix, no verdict: the request went out and nothing came
   // back. Same shape settlementOnThrow (chat-stream.ts) classifies as "unknown"
   // — an abort of the paid retry, an idle timeout, a socket reset mid-flight.
@@ -238,7 +252,7 @@ export function formatError(message: string, opts?: { altModels?: string; afterP
     // wrong advice for a call that may already have paid. Say what is known
     // (the payment went out), what is not (whether it settled), and where to
     // look — never "nothing was charged" and never "the charge stands".
-    const account = isApiKeyMode();
+    const account = accountRail();
     const carrying = account ? "the account key" : "the payment signature";
     const failure = isServerError
       ? `The gateway failed AFTER the request carrying ${carrying} was sent, and did not say whether this call was billed`
@@ -271,11 +285,11 @@ export function formatError(message: string, opts?: { altModels?: string; afterP
     // requireWalletMode ("unset BLOCKRUN_API_KEY …") — off the rail the user
     // chose. Tested first so the branch never reaches getChain(), which on an
     // account-only machine is a session-file/keychain probe for nothing (C28).
-    if (isApiKeyMode()) {
+    if (accountRail()) {
       errorText += `\n\nYour BlockRun account is out of credit. Top up at ${ACCOUNT_CREDITS_URL} ` +
         `(the API key stays the same).`;
     } else {
-      const chain = getChain();
+      const chain = walletChain();
       const network = chain === "solana" ? "Solana" : chain === "arc" ? "Arc" : "Base";
       errorText += `\n\nThis error usually means your wallet needs funding.\n` +
         `Run blockrun_wallet with action: "setup" to get funding instructions.\n\n` +

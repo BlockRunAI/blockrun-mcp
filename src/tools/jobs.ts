@@ -39,16 +39,18 @@ With job_id: returns the finished result exactly as the original tool would have
         wait_seconds: z.number().int().min(0).max(MAX_JOB_WAIT_SECONDS).optional().describe(`How long to wait for a running job before answering "pending" again (default ${DEFAULT_JOB_WAIT_SECONDS}).`),
       },
     },
-    async ({ job_id, wait_seconds }): Promise<CallToolResult> => {
+    async ({ job_id, wait_seconds }, extra): Promise<CallToolResult> => {
       if (job_id !== undefined) {
         const id = job_id.trim();
-        const result = await jobs.read(id, wait_seconds);
+        // The request's abort signal: a result handed to a call the client
+        // already abandoned is not "collected" (the listing keeps saying so).
+        const result = await jobs.read(id, wait_seconds, extra?.signal);
         if (result) return result;
         return {
           content: [{
             type: "text",
             text:
-              `Unknown job_id "${id}": this server process has no record of it. Jobs live in memory — a restarted server forgets them, and only the newest finished jobs are kept. ` +
+              `Unknown job_id "${id}": this server process has no record of it. Jobs live in memory — a restarted server forgets them, and only a bounded number of finished jobs are kept. ` +
               `Call blockrun_jobs without job_id to list the jobs this process holds. ` +
               `If an earlier answer named a gateway job id, that finished job stays claimable on the gateway for ~48h (that answer says how to collect it); do not re-run blockrun_video / blockrun_music for it — that starts and charges a new job.`,
           }],

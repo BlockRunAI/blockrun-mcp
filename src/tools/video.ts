@@ -16,7 +16,7 @@ import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { isBlockedFetchHostResolved } from "../utils/ssrf.js";
-import { defaultJobRegistry, jobHandler, type JobRegistry } from "../utils/jobs.js";
+import { defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -526,6 +526,11 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         job.booked(recordActualSpend(budget, paidUsd, estimatedCost, agent_id));
         bookedUsd = paidUsd ?? estimatedCost;
       };
+      // The rail and gateway this job pays on, fixed when its paid phase
+      // starts (below). Unset before that: the catch then reads them live, as
+      // it always did, for the pre-payment refusals.
+      let pin: { rail: JobRail; apiBase: string } | undefined;
+      const accountRail = () => (pin ? pin.rail === "account" : isApiKeyMode());
       try {
         const selectedModel = model || "xai/grok-imagine-video";
 
@@ -753,9 +758,16 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         ].filter(Boolean).map((x) => ` · ${x}`).join("");
         const confirm = await confirmSpend(server, { usd: estimatedCost, label: `video · ${selectedModel} · ${billedSeconds}s${referenceLabel}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
-        // The paid phase starts here, and so does the caller's wait clock
-        // (utils/jobs.ts) — after the dialog, which is a human, not the job.
-        job.begin({ model: selectedModel, rail: isApiKeyMode() ? "account" : getChain(), estimateUsd: estimatedCost });
+        // The paid phase starts here: the job is registered (utils/jobs.ts), so
+        // a call whose wait window the dialog already used up still gets a handle.
+        // Pin the rail and the gateway NOW, for the rest of the job: it can
+        // outlive this call (utils/jobs.ts), and a chain switch meanwhile
+        // (blockrun_wallet action:"chain") must not send its payment-signed
+        // polls to the other chain's gateway, nor reword its outcome for a
+        // rail it never paid on. Nothing about what is signed changes.
+        const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
+        pin = pinned;
+        job.begin({ model: selectedModel, rail: pinned.rail, estimateUsd: estimatedCost });
 
         const body: Record<string, unknown> = { model: selectedModel, prompt };
         if (image_url) body.image_url = image_url;
@@ -783,7 +795,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         }
 
         // ---- Rail 1: account API key. No quote, no signature, no expiry. ----
-        if (isApiKeyMode()) {
+        if (pinned.rail === "account") {
           // Not wrapped in sendPaid: this rail bills at SUBMIT and the helper
           // already classifies every post-submit exit as a BilledJobError
           // (certain or unknown). Arming the tracker here would make a
@@ -795,6 +807,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
             pollIntervalMs: POLL_INTERVAL_MS,
             pollTimeoutMs: VIDEO_POLL_TIMEOUT_MS,
             onProgress: job.progress,
+            apiBase: pinned.apiBase,
           });
           book(paidUsd);
           const clip = (data as { data?: Array<{ url?: string; source_url?: string; duration_seconds?: number; request_id?: string; backed_up?: boolean; last_frame_url?: string; last_frame_backed_up?: boolean }> }).data?.[0];
@@ -834,7 +847,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         }
 
         // ---- Rail 2: Solana wallet. ----
-        if (getChain() === "solana") {
+        if (pinned.rail === "solana") {
           // Loaded only on the Solana branch so Base-only test harnesses and
           // installations never need to initialize SVM payment dependencies.
           const { solanaPaidAsyncPost } = await import("../utils/solana-402.js");
@@ -929,7 +942,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         const privateKey = getOrCreateWalletKey();
         const account = privateKeyToAccount(privateKey);
         // ---- Rail 3: Base wallet. ----
-        const submitUrl = `${getApiBase()}/v1/videos/generations`;
+        const submitUrl = `${pinned.apiBase}/v1/videos/generations`;
 
         // Step 1: get 402 with price + requirements
         const resp402 = await fetchWithTimeout(submitUrl, {
@@ -947,7 +960,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const evmRail = getChain() === "arc" ? "arc" : "base";
+        const evmRail = pinned.rail === "arc" ? "arc" : "base";
         const details = extractPaymentDetails(paymentRequired, railNetwork(evmRail));
         // Network = the active rail, lifetime within the 1h ceiling — refused
         // unsigned otherwise (utils/payment-terms.ts). The catch formats it;
@@ -974,7 +987,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // within a cent (verify:prices), so a quote far above it is a reprice or
         // a substituted model — refuse it unsigned rather than re-reserve it.
         try {
-          assertVideoQuoteSane(settledUsd, estimatedCost, selectedModel, getChain() === "arc" ? "arc" : "base", details.resource?.description);
+          assertVideoQuoteSane(settledUsd, estimatedCost, selectedModel, evmRail, details.resource?.description);
         } catch (err) {
           return { content: [{ type: "text", text: formatError(err instanceof Error ? err.message : String(err)) }], isError: true };
         }
@@ -1058,7 +1071,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // resolveGatewayUrl, not concatenation: it keeps the poll on the origin
         // that took the payment. A paid job polled on the wrong host is money
         // spent for a result that can never be collected.
-        const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url);
+        const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url, pinned.apiBase);
         jobId = submitData.id;
 
         let lastStatus = submitData.status || "queued";
@@ -1247,7 +1260,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    "try again": that submits and bills a second job.
         if (err instanceof BilledJobError) {
           job.booked(recordActualSpend(budget, err.paidUsd, estimatedCost, agent_id));
-          const account = isApiKeyMode();
+          const account = accountRail();
           const billedTo = account ? "the BlockRun account" : "the Solana wallet";
           const what = err.billing === "billed"
             ? `Video generation did not return a clip, but the job was billed to ${billedTo} when the gateway accepted it${err.jobId ? ` (job ${err.jobId})` : ""}.`
@@ -1280,7 +1293,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    chain, decides: 0.50.0 booked on the Solana rail for ANY timeout,
         //    including the unpaid quote probe aborting before anything was
         //    signed (C32/C37).
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCost, what: "Video generation", note: reclaim.trim() || undefined });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCost, what: "Video generation", note: reclaim.trim() || undefined, account: pin ? pin.rail === "account" : undefined });
         if (giveUp) {
           job.booked(giveUp.bookedUsd);
           return { content: [{ type: "text", text: giveUp.text }], isError: true };
@@ -1291,7 +1304,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    C13). No reclaim note: there is no finished job.
         if (err instanceof JobFailedError) {
           return {
-            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5" }) }],
+            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", rail: pin?.rail }) }],
             isError: true,
           };
         }
@@ -1301,7 +1314,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    would promise "no payment was taken" on a settled-at-submit route.
         if (hasLabelledServerStatus(errMsg)) {
           return {
-            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent }) + reclaim }],
+            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent, rail: pin?.rail }) + reclaim }],
             isError: true,
           };
         }
@@ -1311,14 +1324,14 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    settlement needs a signed poll to observe "completed", so nothing
         //    settled. (On the account rail every post-submit exit is step 2.)
         if (isTimeoutError(err)) {
-          const base = !isApiKeyMode();
+          const base = !accountRail();
           return {
             content: [{ type: "text", text: `Video generation timed out.${base ? ` No payment was taken.${reclaim}` : ""}\nError: ${errMsg}` }],
             isError: true,
           };
         }
         return {
-          content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent }) }],
+          content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent, rail: pin?.rail }) }],
           isError: true,
         };
       } finally {

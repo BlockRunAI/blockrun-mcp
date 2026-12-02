@@ -15,7 +15,7 @@ import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl } from ".
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
-import { defaultJobRegistry, jobHandler, type JobRegistry } from "../utils/jobs.js";
+import { defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -166,6 +166,11 @@ Returns a permanent BlockRun-hosted URL.`,
         job.booked(recordActualSpend(budget, paidUsd, MUSIC_COST, agent_id));
         bookedUsd = paidUsd ?? MUSIC_COST;
       };
+      // The rail and gateway this job pays on, fixed when its paid phase
+      // starts (below). Unset before that: the catch then reads them live, as
+      // it always did, for the pre-payment refusals.
+      let pin: { rail: JobRail; apiBase: string } | undefined;
+      const accountRail = () => (pin ? pin.rail === "account" : isApiKeyMode());
       try {
         // NO CHAIN GUARD. This tool refused every Solana call until 2026-09-05
         // ("settles on Base only"), which stopped being true well before that:
@@ -193,15 +198,22 @@ Returns a permanent BlockRun-hosted URL.`,
         // reservation. No-ops when off, sub-threshold, or unsupported by the client.
         const confirm = await confirmSpend(server, { usd: MUSIC_COST, label: `music · ${model}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
-        // The paid phase starts here, and so does the caller's wait clock
-        // (utils/jobs.ts) — after the dialog, which is a human, not the job.
-        job.begin({ model, rail: isApiKeyMode() ? "account" : getChain(), estimateUsd: MUSIC_COST });
+        // The paid phase starts here: the job is registered (utils/jobs.ts), so
+        // a call whose wait window the dialog already used up still gets a handle.
+        // Pin the rail and the gateway NOW, for the rest of the job: it can
+        // outlive this call (utils/jobs.ts), and a chain switch meanwhile
+        // (blockrun_wallet action:"chain") must not send its payment-signed
+        // polls to the other chain's gateway, nor reword its outcome for a
+        // rail it never paid on. Nothing about what is signed changes.
+        const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
+        pin = pinned;
+        job.begin({ model, rail: pinned.rail, estimateUsd: MUSIC_COST });
 
         const body: Record<string, unknown> = { model, prompt, instrumental };
         if (lyrics?.trim()) body.lyrics = lyrics.trim();
 
         // ---- Rail 1: account API key. No quote, no signature, no expiry. ----
-        if (isApiKeyMode()) {
+        if (pinned.rail === "account") {
           // Not wrapped in sendPaid: this rail bills at SUBMIT and the helper
           // classifies every post-submit exit as a BilledJobError itself.
           // Arming here would make a not_charged terminal failure whose
@@ -213,6 +225,7 @@ Returns a permanent BlockRun-hosted URL.`,
             submitTimeoutMs: MUSIC_SUBMIT_TIMEOUT_MS,
             pollTimeoutMs: MUSIC_POLL_TIMEOUT_MS,
             onProgress: job.progress,
+            apiBase: pinned.apiBase,
           });
           book(paidUsd);
           const t = (data as { data?: Array<{ url: string; duration_seconds?: number; lyrics?: string }> }).data?.[0];
@@ -226,7 +239,7 @@ Returns a permanent BlockRun-hosted URL.`,
         // says payment_status "settled_optimistic"); the helper reads that
         // from the wire and turns every later failure into a BilledJobError,
         // which the catch books as a certain charge.
-        if (getChain() === "solana") {
+        if (pinned.rail === "solana") {
           const { solanaPaidAsyncPost } = await import("../utils/solana-402.js");
           const { data, paidUsd, txHash, jobId: solJobId } = await solanaPaidAsyncPost("/v1/audio/generations", body, {
             pollBudgetMs: MUSIC_POLL_BUDGET_MS,
@@ -279,7 +292,7 @@ Returns a permanent BlockRun-hosted URL.`,
         // ---- Rail 3: Base wallet. The original EIP-3009 402 flow. ----
         const privateKey = getOrCreateWalletKey();
         const account = privateKeyToAccount(privateKey);
-        const url = `${getApiBase()}/v1/audio/generations`;
+        const url = `${pinned.apiBase}/v1/audio/generations`;
 
         // Step 1: get 402
         const resp402 = await fetchWithTimeout(url, {
@@ -297,7 +310,7 @@ Returns a permanent BlockRun-hosted URL.`,
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const rail = getChain() === "arc" ? "arc" : "base";
+        const rail = pinned.rail === "arc" ? "arc" : "base";
         const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
         // Network = the active rail, lifetime within the ceiling — refused
         // unsigned otherwise (utils/payment-terms.ts).
@@ -389,7 +402,7 @@ Returns a permanent BlockRun-hosted URL.`,
           // different one. It does not see redirects — fetchWithTimeout
           // (utils/http.ts) is what refuses a cross-origin redirect on any
           // request carrying the payment header.
-          const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url);
+          const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url, pinned.apiBase);
           jobId = submitData.id;
           // Observation only: what a pending answer shows (utils/jobs.ts).
           job.progress({ jobId, status: submitData.status || "queued", chargedAtSubmit: false });
@@ -525,7 +538,7 @@ Returns a permanent BlockRun-hosted URL.`,
         //    thing the caller must not do is "try again".
         if (err instanceof BilledJobError) {
           job.booked(recordActualSpend(budget, err.paidUsd, MUSIC_COST, agent_id));
-          const account = isApiKeyMode();
+          const account = accountRail();
           const billedTo = account ? "the BlockRun account" : "the Solana wallet";
           const what = err.billing === "billed"
             ? `Music generation did not return a track, but the job was billed to ${billedTo} when the gateway accepted it${err.jobId ? ` (job ${err.jobId})` : ""}.`
@@ -550,7 +563,7 @@ Returns a permanent BlockRun-hosted URL.`,
         //    observed: an inline submit can settle (200) and the gateway
         //    settles a completed poll whether or not we are still connected.
         //    Booked and said out loud; the tracker decides, not the chain.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: MUSIC_COST, what: "Music generation", note: reclaim.trim() || undefined });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: MUSIC_COST, what: "Music generation", note: reclaim.trim() || undefined, account: pin ? pin.rail === "account" : undefined });
         if (giveUp) {
           job.booked(giveUp.bookedUsd);
           return { content: [{ type: "text", text: giveUp.text }], isError: true };
@@ -558,25 +571,25 @@ Returns a permanent BlockRun-hosted URL.`,
         // 5. The gateway said the job failed and nothing was charged — whatever
         //    the upstream text says (MiniMax's is "aborted due to timeout").
         if (err instanceof JobFailedError) {
-          return { content: [{ type: "text", text: formatError(`Music generation failed: ${errMsg}`) }], isError: true };
+          return { content: [{ type: "text", text: formatError(`Music generation failed: ${errMsg}`, { rail: pin?.rail }) }], isError: true };
         }
         // 6. A labelled 5xx is an answer, not a timeout, however it reads.
         if (hasLabelledServerStatus(errMsg)) {
-          return { content: [{ type: "text", text: formatError(`Music generation failed: ${errMsg}`, { afterPayment: paidRequestSent }) + reclaim }], isError: true };
+          return { content: [{ type: "text", text: formatError(`Music generation failed: ${errMsg}`, { afterPayment: paidRequestSent, rail: pin?.rail }) + reclaim }], isError: true };
         }
         // 7. A timeout with nothing outstanding: the unpaid quote probe, a
         //    signing failure, or a deadline after the last poll was answered —
         //    settlement needs a signed request the gateway answers as settled,
         //    and the last one was not.
         if (isTimeoutError(err)) {
-          const base = !isApiKeyMode();
+          const base = !accountRail();
           return {
             content: [{ type: "text", text: `Music generation timed out.${base ? ` No payment was taken.${reclaim}` : ""}\nError: ${errMsg}` }],
             isError: true,
           };
         }
         return {
-          content: [{ type: "text", text: formatError(`Music generation failed: ${errMsg}`, { afterPayment: paidRequestSent }) }],
+          content: [{ type: "text", text: formatError(`Music generation failed: ${errMsg}`, { afterPayment: paidRequestSent, rail: pin?.rail }) }],
           isError: true,
         };
       } finally {

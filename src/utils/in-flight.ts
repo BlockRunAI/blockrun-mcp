@@ -237,13 +237,20 @@ export function settleGiveUp(
     what: string;
     /** Extra sentence appended before the error line (e.g. a reclaim note). */
     note?: string;
+    /**
+     * Whether the call ran on the account rail, when the caller pinned it at
+     * the start of its paid phase. Omitted: read now (isApiKeyMode()). A
+     * background job (utils/jobs.ts) can outlive a rail change, and the
+     * sentence must describe the rail the payment actually went out on.
+     */
+    account?: boolean;
   },
 ): { text: string; bookedUsd: number } | null {
   if (!paid.mayHaveSettled(err)) return null;
   const bookedUsd = paid.quotedUsd ?? Math.max(0, opts.estimateUsd);
   recordActualSpend(opts.budget, paid.quotedUsd, opts.estimateUsd, opts.agentId);
   const errMsg = err instanceof Error ? err.message : String(err);
-  const account = isApiKeyMode();
+  const account = opts.account ?? isApiKeyMode();
   const carrying = account ? "the account key" : "the payment signature";
   const where = account
     ? `check blockrun_wallet action:"report" and ${ACCOUNT_ACTIVITY_URL}`

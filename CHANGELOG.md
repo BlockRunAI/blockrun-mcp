@@ -12,9 +12,12 @@ payment, but the result went to a call the client had already dropped.
 The money was paid, nothing was delivered, and running the tool again paid
 a second time.
 
-- **Both tools now wait at most `wait_seconds`** (default 50, up to the
-  tool's full budget) once the paid phase starts. A job that finishes in
-  that window is returned exactly as before. One that does not gets a
+- **Both tools now answer within `wait_seconds`** (default 50, up to the
+  tool's full budget) of the call's start. Validation and the
+  `BLOCKRUN_CONFIRM_SPEND` dialog count, because the client's own timeout
+  counts them; if they used the window up, the call answers "pending" as
+  soon as the paid phase starts. A job that finishes in the window is
+  returned exactly as before. One that does not gets a
   non-error `status: "pending"` answer with a `job_id`, the gateway job id
   once known, the last gateway status, elapsed time, and where the money
   stands on that rail. On Base and Arc no charge has been observed until the
@@ -25,14 +28,21 @@ a second time.
   tool would have, errors included, or waits up to `wait_seconds` and answers
   "pending" again. Without `job_id` it lists this session's jobs, so a call
   the client timed out on can still be found. Reading a job never polls the
-  gateway, signs or books anything. Jobs live in memory: a restarted server
-  forgets them, and only the newest 50 finished jobs are kept.
+  gateway, signs or books anything. A result returned on a request the client
+  had already abandoned does not count as collected. Jobs live in memory: a
+  restarted server forgets them. Beyond 50 finished jobs, collected ones are
+  dropped first, oldest finish first; an uncollected result goes only past a
+  hard ceiling of 200.
 - **The payment logic did not change.** The job runs the same handler on its
   own deadlines: reservation, in-flight tracking, deadlines clamped to the
   signed authorization, booking at observed settlement, and the error
   classification. The wait window only decides when the call returns.
-  Nothing is aborted when it ends, and time in the `BLOCKRUN_CONFIRM_SPEND`
-  dialog does not count against it. A decline still returns at once.
+  Nothing is aborted when it ends. A decline still returns at once.
+- **A job keeps the rail it started on.** The gateway, the rail and the auth
+  mode are pinned when the paid phase starts. A `blockrun_wallet
+  action:"chain"` switch while a job runs no longer sends a Base job's
+  payment-signed polls to the Solana gateway (the job could never have been
+  collected), and its outcome is worded for the rail it paid on.
 - `blockrun_jobs` ships in the `full` and `media` profiles, wherever video or
   music is registered. That makes 20 tools.
 

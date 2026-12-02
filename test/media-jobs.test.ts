@@ -47,10 +47,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // the test wants. Empty script = the test expected NO network call.
 let script: Array<() => unknown> = [];
 let fetchCalls = 0;
+let fetchLog: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
 mock.module("../src/utils/http.js", {
   namedExports: {
-    fetchWithTimeout: async () => {
+    fetchWithTimeout: async (url: string, init: { method?: string; headers?: Record<string, string> } = {}) => {
       fetchCalls++;
+      fetchLog.push({ url, method: init.method ?? "GET", headers: init.headers ?? {} });
       const next = script.shift();
       if (!next) throw new Error("UNEXPECTED_NETWORK_CALL");
       return next();
@@ -71,13 +73,13 @@ mock.method(Date, "now", () => realNow() + clockOffset);
 
 let chain: "base" | "solana" = "base";
 const account = () => Boolean(process.env.BLOCKRUN_API_KEY);
+const liveBase = () => (account() ? "https://api.blockrun.ai" : chain === "solana" ? "https://sol.blockrun.ai/api" : "https://blockrun.ai/api");
 mock.module("../src/utils/wallet.js", {
   namedExports: {
-    getApiBase: () => (account() ? "https://api.blockrun.ai" : "https://blockrun.ai/api"),
-    resolveGatewayUrl: (u: string) => {
-      const base = account() ? "https://api.blockrun.ai" : "https://blockrun.ai/api";
-      return u.startsWith("http") ? u : `${base}${u.startsWith("/api/") ? u.slice(4) : u}`;
-    },
+    // Live, like the real one: the chain and the auth mode decide the gateway.
+    getApiBase: () => liveBase(),
+    resolveGatewayUrl: (u: string, base: string = liveBase()) =>
+      u.startsWith("http") ? u : `${base}${u.startsWith("/api/") ? u.slice(4) : u}`,
     getChain: () => chain,
     getOrCreateWalletKey: () => TEST_KEY,
     getWalletInfo: async () => ({ address: "0xTEST" }),
@@ -139,7 +141,7 @@ mock.module("../src/utils/onramp.js", {
 const { registerVideoTool, estimateVideoCost } = await import("../src/tools/video.js");
 const { registerMusicTool } = await import("../src/tools/music.js");
 const { registerJobsTool } = await import("../src/tools/jobs.js");
-const { JobRegistry } = await import("../src/utils/jobs.js");
+const { JobRegistry, pendingMoneyStatement } = await import("../src/utils/jobs.js");
 const { BilledJobError } = await import("../src/utils/api-key-call.js");
 const { JobFailedError } = await import("../src/utils/poll.js");
 const { withTxFee } = await import("../src/utils/tx-fee.js");
@@ -155,7 +157,8 @@ const MUSIC_COST = withTxFee(0.1575);
 const GROK = "xai/grok-imagine-video";
 const GROK_ESTIMATE = estimateVideoCost(GROK);
 
-type Handler = (args: Record<string, unknown>) => Promise<any>;
+type Extra = { signal?: AbortSignal };
+type Handler = (args: Record<string, unknown>, extra?: Extra) => Promise<any>;
 function makeHarness(opts: { caps?: unknown; elicit?: (req: unknown) => Promise<unknown> } = {}) {
   const handlers = new Map<string, Handler>();
   const server = {
@@ -168,9 +171,9 @@ function makeHarness(opts: { caps?: unknown; elicit?: (req: unknown) => Promise<
   registerMusicTool(server, budget, registry);
   registerJobsTool(server, registry);
   return {
-    video: (a: Record<string, unknown>) => handlers.get("blockrun_video")!(a),
-    music: (a: Record<string, unknown>) => handlers.get("blockrun_music")!(a),
-    jobs: (a: Record<string, unknown> = {}) => handlers.get("blockrun_jobs")!(a),
+    video: (a: Record<string, unknown>, extra?: Extra) => handlers.get("blockrun_video")!(a, extra),
+    music: (a: Record<string, unknown>, extra?: Extra) => handlers.get("blockrun_music")!(a, extra),
+    jobs: (a: Record<string, unknown> = {}, extra?: Extra) => handlers.get("blockrun_jobs")!(a, extra),
     budget,
     registry,
   };
@@ -190,6 +193,7 @@ const trackInline = () => ok({ model: "minimax/music-2.5+", data: [{ url: "https
 function reset() {
   script = [];
   fetchCalls = 0;
+  fetchLog = [];
   clockOffset = 0;
   chain = "base";
   quotedAmount = "400000";
@@ -499,18 +503,27 @@ test("a decline in the confirm dialog returns at once and registers nothing", as
   assert.match(text(list), /No media jobs/);
 });
 
-test("time spent in the confirm dialog is not on the wait clock", async () => {
+test("time spent in the confirm dialog counts against wait_seconds: a window it used up answers pending right after begin", async () => {
   reset();
   quotedAmount = "157500";
-  script = [resp402, trackInline];
+  const submit = deferred<unknown>();
+  script = [resp402, () => submit.promise];
   const h = makeHarness({
     caps: { elicitation: {} },
     elicit: async () => { await sleep(1_500); return { action: "accept" }; },
   });
-  // The dialog alone outlasts a 1s window; the job after it does not.
-  const res = await h.music({ prompt: "lofi", wait_seconds: 1 });
-  assert.notEqual(res.structuredContent?.status, "pending", text(res));
+  // The client's own timeout counted the dialog, so the window does too: a
+  // 1.5s dialog against a 1s window leaves nothing to wait, and the call
+  // answers with the (already registered) handle the moment the paid phase starts.
+  const started = performance.now();
+  const pending = await h.music({ prompt: "lofi", wait_seconds: 1 });
+  const took = performance.now() - started;
+  assertPending(pending, "blockrun_music");
+  assert.ok(took < 1_900, `answered right after begin(), not a full window later: ${Math.round(took)}ms`);
+  submit.resolve(trackInline());
+  const res = await h.jobs({ job_id: pending.structuredContent.job_id, wait_seconds: 30 });
   assert.match(text(res), /Track ready/);
+  assert.ok(Math.abs(h.budget.spent - 0.1575) < 1e-9);
 });
 
 test("a background task that throws out of its own catch is captured, never an unhandled rejection", async () => {
@@ -555,15 +568,19 @@ test("blockrun_jobs: an unknown job_id is a clear miss that points at the gatewa
 // The registry on its own
 // ---------------------------------------------------------------------------
 
-test("registry: the wait clock starts at begin(), not at the call", async () => {
+test("registry: the wait clock starts at the call, not at begin()", async () => {
   const registry = new JobRegistry();
-  const res = await registry.run("blockrun_video", 1, 900, async (job) => {
-    await sleep(1_200); // validation + a dialog, before the paid phase
+  // 1.2s of validation + dialog, then a 0.3s job: 1.5s from the call.
+  const body = async (job: any) => {
+    await sleep(1_200);
     job.begin({ model: "m", rail: "base", estimateUsd: 0.1 });
     await sleep(300);
-    return { content: [{ type: "text", text: "done" }] };
-  });
-  assert.equal(text(res), "done");
+    return { content: [{ type: "text" as const, text: "done" }] };
+  };
+  const tight = await registry.run("blockrun_video", 1, 900, body);
+  assert.equal(tight.structuredContent?.status, "pending", "a 1s window was spent before begin()");
+  const roomy = await registry.run("blockrun_video", 3, 900, body);
+  assert.equal(text(roomy), "done");
 });
 
 test("registry: a body that never begins is answered directly and leaves no record", async () => {
@@ -573,7 +590,7 @@ test("registry: a body that never begins is answered directly and leaves no reco
   assert.equal(registry.list().length, 0);
 });
 
-test("registry: running jobs are never evicted; finished ones beyond the cap go oldest first", async () => {
+test("registry: running jobs are never evicted; collected ones beyond the cap go oldest-finished first", async () => {
   const registry = new JobRegistry({ maxFinished: 2 });
   const hold = deferred<void>();
   const running = await registry.run("blockrun_video", 0, 900, async (job) => {
@@ -614,5 +631,127 @@ test("registry: a body that throws after begin() is captured as an error result"
     assert.deepEqual(unhandled, []);
   } finally {
     process.off("unhandledRejection", trap);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 1
+// ---------------------------------------------------------------------------
+
+test("registry: eviction goes by finish order — a long job finishing after newer short ones keeps its result", async () => {
+  const registry = new JobRegistry({ maxFinished: 2, hardMaxFinished: 4 });
+  const hold = deferred<void>();
+  const long = await registry.run("blockrun_video", 0, 900, async (job) => {
+    job.begin({ model: "long", rail: "base", estimateUsd: 1 });
+    await hold.promise;
+    return { content: [{ type: "text", text: "long done" }] };
+  });
+  assert.equal(long.structuredContent?.status, "pending");
+  for (const n of [1, 2, 3]) {
+    await registry.run("blockrun_music", 5, 900, async (job) => {
+      job.begin({ model: `m${n}`, rail: "base", estimateUsd: 1 });
+      return { content: [{ type: "text", text: `done ${n}` }] };
+    });
+  }
+  hold.resolve();
+  await sleep(10);
+  // The long job is the NEWEST finish, and nobody has collected it (it may
+  // be paid for): the oldest collected results make room instead.
+  assert.deepEqual(registry.list().map((j) => j.model), ["long", "m3"]);
+  const res = await registry.read(String(long.structuredContent!.job_id), 1);
+  assert.equal(text(res), "long done");
+});
+
+test("registry: uncollected finished jobs go only past the hard ceiling, oldest finish first", async () => {
+  const registry = new JobRegistry({ maxFinished: 1, hardMaxFinished: 3 });
+  const gone = new AbortController();
+  gone.abort(); // every call below was abandoned by its client: nothing is collected
+  for (const n of [1, 2, 3, 4, 5]) {
+    await registry.run("blockrun_music", 5, 900, async (job) => {
+      job.begin({ model: `u${n}`, rail: "base", estimateUsd: 1 });
+      return { content: [{ type: "text", text: `done ${n}` }] };
+    }, gone.signal);
+  }
+  assert.deepEqual(registry.list().map((j) => j.model), ["u3", "u4", "u5"]);
+  assert.ok(registry.list().every((j) => !j.delivered));
+});
+
+test("a result returned on a request the client already abandoned is not marked collected", async () => {
+  reset();
+  script = [resp402, videoSubmit, videoDone];
+  const h = makeHarness();
+  const gone = new AbortController();
+  gone.abort(); // e.g. wait_seconds 900 against a client that gave up at 60s
+  const res = await h.video({ prompt: "a cube", model: GROK, wait_seconds: 30 }, { signal: gone.signal });
+  assert.equal(res.structuredContent.url, "https://blockrun.ai/media/vid_1.mp4");
+  let list = await h.jobs({});
+  const id = list.structuredContent.jobs[0].job_id;
+  assert.equal(list.structuredContent.jobs[0].result_collected, false);
+  assert.match(text(list), /result not yet collected/);
+
+  // A blockrun_jobs read on an abandoned request does not count either…
+  await h.jobs({ job_id: id }, { signal: gone.signal });
+  list = await h.jobs({});
+  assert.equal(list.structuredContent.jobs[0].result_collected, false);
+
+  // …a live one does.
+  const again = await h.jobs({ job_id: id });
+  assert.deepEqual(again, res);
+  list = await h.jobs({});
+  assert.equal(list.structuredContent.jobs[0].result_collected, true);
+  assert.doesNotMatch(text(list), /result not yet collected/);
+});
+
+test("a chain switch while a Base job runs in the background does not move its requests to the other gateway", async () => {
+  reset();
+  const quote = deferred<unknown>();
+  script = [() => quote.promise, videoSubmit, videoDone];
+  const h = makeHarness();
+  const pending = await h.video({ prompt: "a cube", model: GROK, wait_seconds: 0 });
+  assertPending(pending, "blockrun_video");
+  assert.equal(pending.structuredContent.rail, "base");
+
+  chain = "solana"; // blockrun_wallet action:"chain" chain:"solana", mid-job
+  quote.resolve(resp402());
+  const res = await h.jobs({ job_id: pending.structuredContent.job_id, wait_seconds: 60 });
+  assert.notEqual(res.isError, true, text(res));
+  assert.equal(res.structuredContent.url, "https://blockrun.ai/media/vid_1.mp4");
+  assert.equal(fetchLog.length, 3);
+  for (const r of fetchLog) assert.ok(r.url.startsWith("https://blockrun.ai/api/"), `stayed on the Base gateway: ${r.url}`);
+  assert.equal(paymentsSigned, 1);
+  assert.ok(Math.abs(h.budget.spent - 0.4) < 1e-9);
+});
+
+test("an auth-mode change while an account job runs keeps its polls, credential and wording on the account rail", async () => {
+  reset();
+  setAccountRail(true);
+  const submit = () => ({ status: 202, ok: true, headers: headers({ "x-blockrun-cost-usd": "0.157500" }), json: async () => ({ id: "mus_a", poll_url: "/api/v1/audio/generations/mus_a", status: "queued" }) });
+  script = [submit, () => { clockOffset += 3_600_000; return accepted("in_progress"); }];
+  const h = makeHarness();
+  const pending = await h.music({ prompt: "lofi", wait_seconds: 0 });
+  assertPending(pending, "blockrun_music");
+  setAccountRail(false); // the key went away mid-job
+
+  const res = await h.jobs({ job_id: pending.structuredContent.job_id, wait_seconds: 60 });
+  assert.equal(res.isError, true);
+  assert.match(text(res), /billed to the BlockRun account when the gateway accepted it \(job mus_a\)/);
+  assert.doesNotMatch(text(res), /Solana wallet/);
+  const poll = fetchLog.find((r) => r.method === "GET")!;
+  assert.ok(poll.url.startsWith("https://api.blockrun.ai/"), poll.url);
+  assert.ok(Object.values(poll.headers).some((v) => String(v).includes("brk_live_")), "the poll still carries the account credential");
+  assert.ok(Math.abs(h.budget.spent - 0.1575) < 1e-9);
+});
+
+test("pending wording never promises a failed job is free while a paid request may be in flight", () => {
+  const cases = [
+    { tool: "blockrun_video", rail: "base" },
+    { tool: "blockrun_music", rail: "base" },
+    { tool: "blockrun_video", rail: "arc" },
+    { tool: "blockrun_video", rail: "solana", chargedAtSubmit: false },
+  ] as const;
+  for (const c of cases) {
+    const t = pendingMoneyStatement({ ...c, estimateUsd: 0.4, bookedUsd: null, gatewayJobId: "j" });
+    assert.match(t, /A failed job is not charged unless a paid request was already in flight; the final result will say which\./, `${c.tool}/${c.rail}`);
+    assert.doesNotMatch(t, /if the job fails, it is not charged/, `${c.tool}/${c.rail}`);
   }
 });
