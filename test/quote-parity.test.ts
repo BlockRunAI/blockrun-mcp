@@ -73,6 +73,7 @@ const { registerModalTool } = await import("../src/tools/modal.js");
 const { registerWalletTool } = await import("../src/tools/wallet.js");
 const { registerModelsTool } = await import("../src/tools/models.js");
 const { registerDexTool } = await import("../src/tools/dex.js");
+const { registerJobsTool } = await import("../src/tools/jobs.js");
 const { registerQuoteTool } = await import("../src/tools/quote.js");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -107,6 +108,7 @@ registerModalTool(server, budget);
 registerWalletTool(server, budget);
 registerModelsTool(server, { models: null });
 registerDexTool(server);
+registerJobsTool(server);
 registerQuoteTool(server, budget, {
   walletAddress: async () => "0x00000000000000000000000000000000000000aa",
   balance: async () => { balanceReads++; return 12.5; },
@@ -356,6 +358,8 @@ test("free tools and free actions quote $0 with a reason", async () => {
     ["wallet", { action: "status" }],
     ["models", {}],
     ["dex", { action: "search", query: "pepe" }],
+    ["jobs", {}],
+    ["blockrun_jobs", { job_id: "job_1" }],
     ["speech", { action: "voices" }],
     ["realface", { action: "init", name: "Ava" }],
     ["price", { action: "list", category: "crypto" }],

@@ -403,22 +403,23 @@ export function recordSpending(budget: BudgetState, cost: number, agentId?: stri
 
 /**
  * An x402 `amount` as atomic USDC (6 decimals on Base, Solana and Arc), or
- * null when it is not one. STRICT on purpose: only a string of decimal digits,
- * or a non-negative safe-integer number.
+ * null when it is not one. STRICT on purpose: a string of decimal digits and
+ * nothing else. x402 sends amounts as strings, and @blockrun/llm's signers
+ * refuse any non-string too; one rule everywhere means a numeric or otherwise
+ * malformed amount is refused here, in this server's words ("no charge was
+ * made"), instead of reaching the SDK and coming back as a PaymentError that
+ * a tool's funding-error branch would dress up as "top up your wallet".
  *
  * The amount is what gets SIGNED, and the SDK's payload builders do
- * `BigInt(amount)` — which is far more permissive than the checks that used to
- * read it. A JSON array `["5000000"]` is NaN to Number() (so the old reader
- * returned null and every caller skipped its quote check and its budget
- * re-reserve) and 5000000n to BigInt(): a $5.00 payment was signed against a
+ * `BigInt(amount)` — far more permissive than the Number() the checks used to
+ * read it with. A JSON array `["5000000"]` was NaN to one and 5000000n to the
+ * other, so the old reader returned null and every caller skipped its quote
+ * check and its budget re-reserve: a $5.00 payment was signed against a
  * $0.0545 estimate and a $0.10 cap, and booked at the estimate. "5e6" and
- * "0x4c4b40" disagreed between the two the other way. One reading, used by
- * the check and the signature alike, closes the gap between them.
+ * "0x4c4b40" disagreed between the two the other way.
  */
 export function parseAtomicUsdc(amount: unknown): bigint | null {
-  if (typeof amount === "string") return /^[0-9]+$/.test(amount) ? BigInt(amount) : null;
-  if (typeof amount === "number") return Number.isSafeInteger(amount) && amount >= 0 ? BigInt(amount) : null;
-  return null;
+  return typeof amount === "string" && /^[0-9]+$/.test(amount) ? BigInt(amount) : null;
 }
 
 /**
@@ -436,22 +437,31 @@ export function amountToUsd(amount: unknown): number | null {
 }
 
 /**
- * The quoted USD of a 402 a paid path is about to SIGN, or a throw. Every
+ * The quoted USD of a 402 a paid path is about to SIGN, or a throw (an
+ * unreadable amount, or a $0 quote for a paid call). Every
  * manual-402 path calls this before any other check on the quote: an amount it
  * cannot read is refused unsigned, never waved past assertQuoteNearEstimate
  * (which does not judge null) and the budget re-reserve. The message carries
  * "no charge was made" so formatError does not add funding advice.
  */
 export function readableQuoteUsd(amount: unknown, what: string): number {
-  const usd = amountToUsd(amount);
-  if (usd === null) {
+  const atomic = parseAtomicUsdc(amount);
+  if (atomic === null) {
     throw new Error(
       `The gateway's 402 quote for ${what} carried an unreadable amount (${JSON.stringify(amount)}). ` +
         `Refusing to sign a payment for an amount that could not be validated — no charge was made. ` +
         `This is a gateway fault; retry, and report it if it persists.`,
     );
   }
-  return usd;
+  if (atomic === 0n) {
+    // Readable, and wrong: every route this is called on is paid, so a $0
+    // quote is a gateway fault or a substituted route — not a free call.
+    throw new Error(
+      `The gateway quoted $0 (${JSON.stringify(amount)}) for ${what} — a $0 quote for a paid call. ` +
+        `Refusing to sign it — no charge was made. This is a gateway fault; retry, and report it if it persists.`,
+    );
+  }
+  return Number(atomic) / 1_000_000;
 }
 
 /**

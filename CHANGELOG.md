@@ -101,7 +101,9 @@ The balance line distinguishes a wallet that could not be READ (a locked or
 ACL-denied keychain) from one that does not exist, and never suggests
 creating a new wallet for the former.
 
-`blockrun_quote` is in every profile, so the server now ships 20 tools.
+`blockrun_quote` is in every profile, so the server now ships 21 tools. It
+quotes `blockrun_jobs` as free: collecting or listing a job reads local
+state and never polls, signs or books.
 
 ### Fixed — a 402 amount this server cannot read is never signed
 
@@ -115,13 +117,19 @@ on Base/Arc music, speech and realface, and on Solana speech and realface
 (`solanaPaidPost`).
 
 - **One strict reader.** `parseAtomicUsdc` accepts only a string of decimal
-  digits or a non-negative safe integer. `amountToUsd` and the Solana
-  challenge parser use it. Every manual-402 path reads the quote through
-  `readableQuoteUsd` before any other check, and refuses an unreadable amount
-  unsigned ("no charge was made"), as video and the Solana async helper
-  already did. `solanaPaidPost` now refuses a null amount itself. The async
-  helper's check that a fresh poll challenge did not change the amount now
-  compares parsed values, not `String()`.
+  digits. x402 sends amounts as strings, and the SDK's signers will refuse
+  anything else too, so a numeric amount is now refused here, in this
+  server's words, rather than by the SDK as a `PaymentError` that a tool
+  would word as "fund your wallet". `amountToUsd` and the Solana challenge
+  parser use it.
+- **Every manual-402 path reads the quote through `readableQuoteUsd`** before
+  any other check: Base/Arc video, music, speech and realface, and both
+  Solana helpers. That covers `solanaPaidPost`, which used to hand the caller
+  a null. An unreadable amount is refused unsigned ("no charge was made"). A
+  `"0"` quote on these paid routes is refused as what it is, "a $0 quote for a
+  paid call", not as unreadable. The async helper's check that a fresh poll
+  challenge did not change the amount now compares parsed values, not
+  `String()`.
 - **The signer is a second guard.** Every hand-built payment (Base/Arc
   video, music, speech and realface; every Solana signature, polls
   included) passes `maxAmount` at the quote tolerance ceiling to

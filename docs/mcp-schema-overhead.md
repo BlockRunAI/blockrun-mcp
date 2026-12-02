@@ -17,13 +17,13 @@ by `test/schema-tokens.test.ts` (last: 2026-12-02, `blockrun_jobs` and the media
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 20 | 15,011 |
-| `trading` | 8 | 5,619 |
-| `media` | 8 | 7,600 |
-| `research` | 5 | 2,821 |
-| `chat` | 3 | 2,169 |
+| `full` *(default)* | 21 | 15,263 |
+| `trading` | 9 | 5,871 |
+| `media` | 9 | 7,852 |
+| `research` | 6 | 3,073 |
+| `chat` | 4 | 2,421 |
 
-Descriptions are ~55% of it, input schemas ~41%. `--profile trading` costs 63% less than the
+Descriptions are ~55% of it, input schemas ~41%. `--profile trading` costs 62% less than the
 default for the same workflow.
 
 These figures move with every description edit, so they are not the source of truth — the README

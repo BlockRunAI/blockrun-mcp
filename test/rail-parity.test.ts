@@ -737,7 +737,9 @@ for (const name of ["video", "music"] as const) {
 // against a $0.0545 speech estimate. "5e6" and "0x4c4b40" are the same gap
 // from the other side. Every manual-402 path must refuse all of them unsigned.
 // ---------------------------------------------------------------------------
-const UNREADABLE: unknown[] = [["5000000"], "5e6", "0x4c4b40", " 5000000", "5000000.0", { amount: "5000000" }, -5000000, 5.5];
+// Numbers too: x402 amounts are strings, and a numeric one is refused here, in
+// this server's words, rather than by the SDK as a PaymentError ("fund your wallet").
+const UNREADABLE: unknown[] = [["5000000"], "5e6", "0x4c4b40", " 5000000", "5000000.0", { amount: "5000000" }, -5000000, 5.5, 5000000, 54500];
 const QUOTED_BY_HAND_ON_EVM = ["video", "music", "speech", "realface"]; // Base image is SDK-signed (maxCostPerCall)
 for (const row of ROWS) {
   for (const which of ["base", "arc", "solana"] as const) {
@@ -785,3 +787,26 @@ test("every manual-402 signer is handed the tolerance ceiling as maxAmount (Base
     assert.equal(signed[0].options.maxAmount, quoteCeilingAtomic(speech.reserve), r);
   }
 });
+
+for (const row of ROWS) {
+  for (const which of ["base", "arc", "solana"] as const) {
+    if (which !== "solana" && !QUOTED_BY_HAND_ON_EVM.includes(row.name)) continue;
+    test(`${row.name} on ${which}: a "0" quote is refused as a $0 quote for a paid call, unsigned`, async () => {
+      rail = which === "solana" ? "solana" : "base";
+      evmChain = which === "arc" ? "arc" : "base";
+      termsOverride = which === "arc" ? { network: "eip155:5042", asset: "0x3600000000000000000000000000000000000000" } : {};
+      quotedAmount = "0";
+      script = [resp402];
+      paymentsSigned = 0;
+      const { call, budget } = harness(row.register);
+      const res = await call(row.args);
+      const t = text(res);
+      assert.equal(paymentsSigned, 0, t);
+      assert.equal(res.isError, true, t);
+      assert.match(t, /a \$0 quote for a paid call/, t);
+      assert.match(t, /no charge was made/i, t);
+      assert.doesNotMatch(t, /unreadable|top up|fund your wallet|out of funds/i, t);
+      assert.equal(budget.spent, 0);
+    });
+  }
+}

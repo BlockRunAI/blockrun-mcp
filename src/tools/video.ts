@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, quoteCeilingAtomic, reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, hasLabelledServerStatus } from "../utils/errors.js";
@@ -999,17 +999,15 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // Real on-chain price from the 402 challenge (token-priced upstream, so
         // 1080p/4K can far exceed the per-second table estimate). Book THIS, not
         // the estimate, so the budget cap reflects what was actually settled.
-        const settledUsd = amountToUsd(details.amount);
-        // FAIL CLOSED on a quote we cannot price. amountToUsd returns null for
-        // a missing / non-numeric / non-positive amount — and the old path then
-        // SKIPPED the re-reserve, signed a payment for the raw unvalidated
-        // amount, and booked only the estimate: the last remaining way past the
-        // budget cap. Never sign what we could not read.
-        if (settledUsd === null) {
-          return {
-            content: [{ type: "text", text: formatError(`The gateway's 402 quote carried an unreadable amount (${JSON.stringify(details.amount)}). Refusing to sign a payment for an amount that could not be validated — no charge was made. This is a gateway fault; retry, and report it if it persists.`) }],
-            isError: true,
-          };
+        // FAIL CLOSED on a quote we cannot price — an unreadable amount, or a
+        // $0 quote for a paid call (utils/budget.ts, readableQuoteUsd). The old
+        // path SKIPPED the re-reserve, signed a payment for the raw unvalidated
+        // amount, and booked only the estimate. Never sign what we could not read.
+        let settledUsd: number;
+        try {
+          settledUsd = readableQuoteUsd(details.amount, `${selectedModel} video`);
+        } catch (err) {
+          return { content: [{ type: "text", text: formatError(err instanceof Error ? err.message : String(err)) }], isError: true };
         }
         quotedUsd = settledUsd;
 

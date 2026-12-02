@@ -84,7 +84,7 @@ import { fetchWithTimeout } from "./http.js";
 import { ORIGIN_DID_NOT_ANSWER } from "./uncharged.js";
 import { JobFailedError, notifyProgress, pollTimeoutFor, type AsyncJobProgress } from "./poll.js";
 import { resolveSolanaKey } from "./wallet.js";
-import { amountToUsd, parseAtomicUsdc } from "./budget.js";
+import { amountToUsd, parseAtomicUsdc, readableQuoteUsd } from "./budget.js";
 import { BilledJobError, retryAfterMs } from "./api-key-call.js";
 import { createPollSigner, pollRouteFor, type PollSigner } from "./poll-ownership.js";
 import { assertRailNetwork, assertSolanaUsdc, authorizationSeconds, quotedMaxTimeoutSeconds } from "./payment-terms.js";
@@ -486,9 +486,7 @@ export async function solanaPaidPost(
   // helper below and the Base video path do. Handing the caller a null used
   // to skip its quote check and its budget re-reserve while the signer read
   // the amount on its own terms — a ["5000000"] array signed $5.00.
-  if (context.paidUsd === null) {
-    throw new Error(`The gateway's Solana quote carried an unreadable amount (${JSON.stringify(context.details.amount)}); refusing to sign it. No charge was made.`);
-  }
+  readableQuoteUsd(context.details.amount, "this Solana call");
   opts?.onQuote?.(context.paidUsd, context.details);
   const paymentPayload = await signSolanaChallenge(context, url, privateKey, opts?.maxAmount);
 
@@ -596,9 +594,7 @@ export async function solanaPaidAsyncPost(
 
   const paymentHeader = await readPaymentRequired(quoteResp);
   const original = parseSolanaChallenge(paymentHeader);
-  if (original.paidUsd === null) {
-    throw new Error(`The gateway's Solana quote carried an unreadable amount (${JSON.stringify(original.details.amount)}); refusing to sign it. No charge was made.`);
-  }
+  readableQuoteUsd(original.details.amount, what.toLowerCase());
   opts.onQuote?.(original.paidUsd, original.details);
 
   let paymentPayload = await signSolanaChallenge(original, url, privateKey, opts.maxAmount);

@@ -84,7 +84,7 @@ Or sidestep it: `npm install -g @blockrun/mcp@latest` then
 Only the first run is slow either way — npx caches by exact spec.
 
 **Optional flags** (append after `@latest`): `--profile trading|research|media|chat`
-exposes a smaller tool set so the client loads fewer schemas. Omit for all <!-- br:mcp.tools -->20<!-- /br:mcp.tools --> tools.
+exposes a smaller tool set so the client loads fewer schemas. Omit for all <!-- br:mcp.tools -->21<!-- /br:mcp.tools --> tools.
 
 **Optional env** (`-e KEY=value` on Claude Code, `"env": {}` in JSON):
 `BLOCKRUN_CONFIRM_SPEND=on` asks before each paid call on clients that support MCP
