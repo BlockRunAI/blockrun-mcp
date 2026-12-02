@@ -106,6 +106,15 @@ mock.module("../src/utils/wallet.js", {
   },
 });
 
+// Tripwire: the unpaid free-chat transport (utils/free-chat.ts) does real
+// network I/O, and this suite never drives a free model on a wallet rail.
+// If that changes, fail loudly here instead of reaching the gateway.
+mock.module("../src/utils/free-chat.js", {
+  namedExports: {
+    buildUnpaidChatClient: () => { throw new Error("free-chat transport used in a suite that does not script it"); },
+  },
+});
+
 const { registerChatTool, estimateChatCost } = await import("../src/tools/chat.js");
 
 type Result = { content: Array<{ type: string; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean };

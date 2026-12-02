@@ -21,7 +21,11 @@
 // chatCompletionStream) plus getSpending, so the rest of the chat pipeline —
 // the stream assembler, withSettledCost, settlementOnThrow — runs unchanged.
 import { fetchWithTimeout } from "./http.js";
+import { blockrunMcpUserAgent } from "./user-agent.js";
 import type { StreamChatMessage, StreamChatOptions } from "./chat-stream.js";
+
+/** Wait before the single retry of a 502/503. */
+export const FREE_CHAT_RETRY_DELAY_MS = 1_000;
 
 /** A 402 on the free path. Nothing was signed; the message says so. */
 export class FreeModelChargedError extends Error {
@@ -91,11 +95,22 @@ export interface UnpaidChatClient {
 export function buildUnpaidChatClient(apiBase: string, timeoutMs: number): UnpaidChatClient {
   const url = `${apiBase}/v1/chat/completions`;
   const send = async (model: string, messages: unknown, options: StreamChatOptions | undefined, stream: boolean): Promise<Response> => {
-    const resp = await fetchWithTimeout(url, {
+    const post = () => fetchWithTimeout(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      // The MCP's own identifier, the one the global fetch wrapper stamps on
+      // every BlockRun request (utils/user-agent.ts) — set here as well so
+      // the gateway can attribute free traffic even before that is installed.
+      headers: { "Content-Type": "application/json", "User-Agent": blockrunMcpUserAgent() ?? "blockrun-mcp" },
       body: JSON.stringify(chatBody(model, messages as StreamChatMessage[], options, stream)),
     }, timeoutMs);
+    let resp = await post();
+    // One retry for a 502/503 after ~1s, as the SDK client did on this path.
+    // The request is unpaid, so re-sending it can cost nothing.
+    if (resp.status === 502 || resp.status === 503) {
+      await resp.body?.cancel().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, FREE_CHAT_RETRY_DELAY_MS));
+      resp = await post();
+    }
     if (resp.status === 402) {
       const body = await resp.json().catch(() => null);
       refuse(model, resp, body);

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   amountToUsd,
+  budgetFromEnv,
   checkBudget,
   parseBudgetLimitEnv,
   recordActualSpend,
@@ -235,4 +236,23 @@ test("an invalid operator limit refuses every paid call and still lets a free on
   // Even a session limit set afterwards does not lift it: only a restart does.
   b.limit = 100;
   assert.equal(checkBudget(b, undefined, 0.01).allowed, false);
+});
+
+// The values an operator is most likely to write meaning "no cap" are exactly
+// the ones that now stop paid calls; only unset or blank means unlimited.
+test("BLOCKRUN_BUDGET_LIMIT=unlimited or 0 blocks paid calls; unset or blank is unlimited", () => {
+  for (const raw of ["unlimited", "0", "none", "-1"]) {
+    const b = budgetFromEnv(raw);
+    assert.equal(b.limit, null);
+    assert.equal(b.invalidLimitEnv, raw);
+    const check = checkBudget(b, undefined, 0.01);
+    assert.equal(check.allowed, false, raw);
+    assert.match(check.reason ?? "", /unset it to run without a cap/);
+  }
+  for (const raw of [undefined, "", "   "]) {
+    const b = budgetFromEnv(raw);
+    assert.equal(b.invalidLimitEnv, undefined);
+    assert.equal(checkBudget(b, undefined, 1000).allowed, true, String(raw));
+  }
+  assert.equal(budgetFromEnv("$2.50").limit, 2.5);
 });

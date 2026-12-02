@@ -33,7 +33,19 @@ export function withBlockrunMcpUserAgent(
   }) as typeof fetch;
 }
 
+let installed: string | undefined;
+
+/**
+ * The User-Agent installed for this process (`blockrun-mcp/<version>`), for a
+ * transport that sets it explicitly — utils/free-chat.ts — so the header does
+ * not depend on the global wrapper having been installed first.
+ */
+export function blockrunMcpUserAgent(): string | undefined {
+  return installed;
+}
+
 export function installBlockrunMcpUserAgent(version: string): void {
+  installed = `blockrun-mcp/${version}`;
   const target = globalThis as MarkedGlobal;
   if (target[INSTALL_MARKER]) return;
   globalThis.fetch = withBlockrunMcpUserAgent(globalThis.fetch.bind(globalThis), version);

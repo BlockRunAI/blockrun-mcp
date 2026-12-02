@@ -107,7 +107,10 @@ const videoSubmit = () => ({ status: 202, ok: true, headers: headers(), json: as
 const pending = (status = "in_progress") => ({ status: 202, ok: true, headers: headers(), json: async () => ({ status, payment_status: "not_charged" }) });
 const completion402 = () => ({ status: 402, ok: false, headers: headers({ "payment-required": "completion-challenge" }), json: async () => ({ error: "Payment Required", status: "completed", id: "vid_1" }) });
 const settled = () => ({ status: 200, ok: true, headers: headers({ "x-payment-receipt": "solana-tx" }), json: async () => ({ status: "completed", data: [{ url: "https://blockrun.ai/media/vid_1.mp4" }] }) });
-const fast = { pollBudgetMs: 10_000, pollIntervalMs: 1, submitMaySettle: false };
+// paidPollSpacingMs:0 — these scripts are a strict sequence of answers; the
+// spacing of delivery polls (and the proof retries between them) has its own
+// suite, test/solana-delivery-polls.test.ts.
+const fast = { pollBudgetMs: 10_000, pollIntervalMs: 1, submitMaySettle: false, paidPollSpacingMs: 0 };
 
 // ---- the proof itself ----
 
@@ -280,10 +283,12 @@ for (const [label, endpoint, pollPath, kind] of [
     const r = await solanaPaidAsyncPost(endpoint, { prompt: "t" }, { ...fast, submitMaySettle: true });
     assert.equal(r.paidUsd, 0.5);
     assert.deepEqual(gets().map(hasProof), [true, false, false, false], "never back to the proof");
-    // Settled at POST: the fallback polls prove the payer with the submit's
-    // own transaction. No poll of this route may sign a new payment.
-    assert.ok(gets().slice(1).every((g) => g.headers["PAYMENT-SIGNATURE"] === "signed-svm-payment-1"));
-    assert.equal(paymentsSigned, 1, "the submit only — the fallback signs nothing");
+    // The submit's transaction has landed, and the gateway's verification of
+    // a paid poll rejects a landed transaction: the first delivery poll signs
+    // a fresh one (pinned, verified, not charged), and the next reuse it while
+    // it is young.
+    assert.deepEqual(gets().slice(1).map((g) => g.headers["PAYMENT-SIGNATURE"]), ["signed-svm-payment-2", "signed-svm-payment-2", "signed-svm-payment-2"]);
+    assert.equal(paymentsSigned, 2, "the submit + one fresh signature before the first paid poll");
     assert.equal(errLog.mock.callCount(), 1);
     const line = String(errLog.mock.calls[0].arguments[0]);
     assert.match(line, /refused the ownership proof.*404.*aud_1/);
@@ -400,9 +405,7 @@ test("video: a completion 402 whose challenge cannot be read falls back to payme
   const r = await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast);
   assert.equal(r.txHash, "solana-tx");
   assert.deepEqual(gets().map(hasProof), [true, false]);
-  // No re-sign on fallback: the paid poll carries the submit's payment, and a
-  // stale one would be refused and take the bounded reactive re-sign.
-  assert.equal(paymentsSigned, 1, "the submit's payment only");
+  assert.equal(paymentsSigned, 2, "submit + one fresh signature for the paid poll");
 });
 
 test("video: after a hold, a 402 with no PAYMENT-RESPONSE is a refusal on the bounded re-sign path, not another hold", async () => {

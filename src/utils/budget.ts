@@ -51,7 +51,7 @@ export function checkBudget(
   if (cost > 0 && budget.invalidLimitEnv !== undefined) {
     return {
       allowed: false,
-      reason: `BLOCKRUN_BUDGET_LIMIT="${budget.invalidLimitEnv}" is not a valid USD amount, so this server refuses paid calls instead of running without the cap you asked for. No charge was made. Fix it (e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50) and restart the MCP server`,
+      reason: `BLOCKRUN_BUDGET_LIMIT="${budget.invalidLimitEnv}" is not a valid USD amount, so this server refuses paid calls instead of running without the cap you asked for. No charge was made. Fix it (e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50), or unset it to run without a cap, and restart the MCP server`,
     };
   }
 

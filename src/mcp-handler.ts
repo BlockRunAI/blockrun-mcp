@@ -60,7 +60,7 @@ export function initializeMcpServer(
   if (budget.invalidLimitEnv !== undefined) {
     console.error(
       `[BlockRun] BLOCKRUN_BUDGET_LIMIT="${rawLimit}" is not a positive USD amount — paid calls are REFUSED until it is fixed (free calls still run). ` +
-        `Write it as a plain number, e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50, and restart`,
+        `Write it as a plain number, e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50 (or unset it for no cap), and restart`,
     );
   }
   const modelCache: ModelCache = { models: null };

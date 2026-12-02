@@ -8,10 +8,13 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { buildUnpaidChatClient, FreeModelChargedError } from "../src/utils/free-chat.js";
+import { installBlockrunMcpUserAgent } from "../src/utils/user-agent.js";
 
 type Seen = { url: string; headers: http.IncomingHttpHeaders; body: Record<string, unknown> };
 let seen: Seen[] = [];
 let answer: { status: number; headers?: Record<string, string>; body: string } = { status: 200, body: "{}" };
+// Answered first, one per request, before falling back to `answer`.
+let queue: Array<typeof answer> = [];
 let origin = "";
 let server: http.Server;
 
@@ -21,15 +24,16 @@ before(async () => {
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
       seen.push({ url: req.url ?? "", headers: req.headers, body: raw ? JSON.parse(raw) as Record<string, unknown> : {} });
-      res.writeHead(answer.status, { "content-type": "application/json", ...(answer.headers ?? {}) });
-      res.end(answer.body);
+      const a = queue.shift() ?? answer;
+      res.writeHead(a.status, { "content-type": "application/json", ...(a.headers ?? {}) });
+      res.end(a.body);
     });
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
 after(() => { server.closeAllConnections?.(); server.close(); });
-beforeEach(() => { seen = []; });
+beforeEach(() => { seen = []; queue = []; });
 
 const challenge = (amount: string, viaHeader: boolean) => {
   const pr = { x402Version: 2, accepts: [{ scheme: "exact", network: "eip155:8453", amount, payTo: "0x0000000000000000000000000000000000000001" }] };
@@ -82,4 +86,36 @@ test("the body is the SDK's wire body, and a non-402 failure carries its status"
     assert.match(err.message, /API error: 400 .*unknown model/);
     return true;
   });
+});
+
+test("a 502 or 503 is retried once after about a second, as the SDK did; a second one is the answer", async () => {
+  const ok = { status: 200, body: JSON.stringify({ choices: [{ message: { content: "ok" } }] }) };
+  for (const status of [502, 503]) {
+    seen = [];
+    queue = [{ status, body: "{}" }];
+    answer = ok;
+    const client = buildUnpaidChatClient(origin, 5_000);
+    const started = Date.now();
+    const r = await client.chatCompletion("nvidia/free-model", []);
+    assert.deepEqual(r, { choices: [{ message: { content: "ok" } }] });
+    assert.equal(seen.length, 2, `${status}: one retry`);
+    assert.ok(Date.now() - started >= 900, `${status}: waited before retrying`);
+  }
+  seen = [];
+  queue = [{ status: 503, body: "{}" }, { status: 503, body: "{}" }];
+  await assert.rejects(buildUnpaidChatClient(origin, 5_000).chatCompletion("nvidia/free-model", []), (err: Error & { statusCode?: number }) => err.statusCode === 503);
+  assert.equal(seen.length, 2, "retried once, not more");
+  seen = [];
+  queue = [{ status: 500, body: "{}" }];
+  await assert.rejects(buildUnpaidChatClient(origin, 5_000).chatCompletion("nvidia/free-model", []), (err: Error & { statusCode?: number }) => err.statusCode === 500);
+  assert.equal(seen.length, 1, "a 500 is not retried");
+});
+
+test("the transport sends the MCP's User-Agent", async () => {
+  answer = { status: 200, body: "{}" };
+  await buildUnpaidChatClient(origin, 5_000).chatCompletion("nvidia/free-model", []);
+  assert.match(String(seen[0].headers["user-agent"]), /^blockrun-mcp(\/|$)/);
+  installBlockrunMcpUserAgent("9.9.9-test");
+  await buildUnpaidChatClient(origin, 5_000).chatCompletion("nvidia/free-model", []);
+  assert.equal(seen[1].headers["user-agent"], "blockrun-mcp/9.9.9-test");
 });

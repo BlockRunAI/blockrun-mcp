@@ -616,9 +616,12 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // This is the same defect #140 fixed on the account rail; the
             // Solana wallet rail was never moved across. The async helper
             // handles the inline 200 and the 202 alike, and polls with the
-            // wallet's ownership proof (utils/poll-ownership.ts) — no payment
-            // is signed on an image poll; a gateway that refuses the proof gets
-            // payment-signed polls with a fresh blockhash instead.
+            // wallet's ownership proof (utils/poll-ownership.ts), which signs
+            // no payment. If the gateway refuses the proof, the helper polls
+            // with fresh payment signatures — verified by the gateway and never
+            // charged, since the image settled at submit — at most
+            // SOLANA_ASYNC_MAX_DELIVERY_SIGNATURES per job, spaced across the
+            // budget, retrying the proof in between.
             let solQuotedUsd: number | null = null;
             const { data, paidUsd } = await solanaPaidAsyncPost(endpoint, body, {
               pollBudgetMs: SOLANA_IMAGE_TIMEOUT_MS,

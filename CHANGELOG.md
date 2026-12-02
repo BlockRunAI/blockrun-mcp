@@ -20,28 +20,47 @@ Reported in an outside threat model (source review).
   rather than clamped: a clamped authorization no longer matches the terms the
   gateway checks, and could be rejected after its nonce was spent. The tools'
   own floors (600s for music and video, 120s for realface) still apply.
-- **A payment header never follows a redirect to another host.** Node's fetch
-  keeps `PAYMENT-SIGNATURE` / `X-PAYMENT` on a cross-origin redirect.
-  `fetchWithTimeout` now follows redirects by hand for any request carrying
-  one: same-origin hops are followed (the gateway's trailing-slash 308 keeps
-  working), a cross-origin hop is refused before anything is sent there, and a
-  301/302/303 that would turn a paid POST into a GET is refused. The Base and
-  Solana poll loops surface the refusal instead of retrying it.
-- **Solana polls sign far fewer payments.** The proactive re-sign every 20s is
-  gone. Music and image (settled when the job is submitted) never sign on a
-  poll: a gateway that refuses the submit's own signature gets the paid-job
-  recovery message. Video signs for the completion challenge, then at most 3
-  reactive re-signs and at most 5 after a held settlement, each pinned to the
-  submit's amount, recipient and fee payer. Every give-up names the job id and
-  its poll URL.
-- **An invalid `BLOCKRUN_BUDGET_LIMIT` fails closed.** A value that does not
-  parse used to mean "unlimited". Paid calls are now refused, with a reason
-  naming the value, until the server restarts with a valid one; free calls
-  still run, and unset still means unlimited.
+- **A payment header never follows a redirect to another host — on the
+  MCP's own requests.** Node's fetch keeps `PAYMENT-SIGNATURE` / `X-PAYMENT` on
+  a cross-origin redirect. `fetchWithTimeout` now follows redirects by hand for
+  any request carrying one: same-origin hops are followed (the gateway's
+  trailing-slash 308 keeps working), a cross-origin hop is refused before
+  anything is sent there, and a 301/302/303 that would turn a paid POST into a
+  GET is refused. The Base and Solana poll loops surface the refusal instead
+  of retrying it. This covers the requests the MCP makes itself: music, video,
+  speech and realface submits and polls, the onramp link, and the Solana
+  helper. It does **not** yet cover the paths where `@blockrun/llm` sends the
+  payment: paid chat, Base image, the native Anthropic client and the
+  Polymarket fee. Those get the same rule with the `@blockrun/llm` upgrade.
+- **Solana polls sign far fewer payments, and never abandon a paid job.** The
+  proactive re-sign every 20s (about 45 signatures per job) is gone. Pending
+  jobs poll with the free ownership proof. When the gateway refuses the proof,
+  the job is polled with payment signatures:
+  - at most 6 per job, spaced at least budget/6 apart, with the proof retried
+    in between;
+  - re-signed when older than 35s or after a refusal, because the gateway
+    verifies every paid poll and rejects a stale or already-settled
+    transaction;
+  - never charged on music and image, which settled at submit.
+
+  Proof timestamps follow the gateway's `Date` header when the local clock is
+  off by a minute or more. Once the cap is spent the job is polled with the
+  proof until the deadline. Video's completion payment keeps its own bounds:
+  at most 3 re-signs if it is refused and 5 after a held settlement. Every
+  signature is pinned to the submit's amount, recipient and fee payer. Every
+  give-up names the job id, the poll URL and how to collect the job by hand.
+- **An invalid `BLOCKRUN_BUDGET_LIMIT` fails closed — check yours.** A value
+  that is not a positive USD amount used to mean "unlimited". **It now blocks
+  every paid call until it is fixed and the server is restarted.** That
+  includes `BLOCKRUN_BUDGET_LIMIT=unlimited`, `0`, `-1`, `5,00` and `5 USD`.
+  The refusal names the value, and free calls still run. To run without a
+  cap, leave the variable unset or blank.
 - **An unpriceable estimate is refused**, not booked as a free call.
 - **Free chat never pays.** An explicit free model and `mode:"free"` now send
   an unpaid request on the wallet rails and refuse any 402, so a gateway that
-  starts charging a free id gets a refusal instead of a payment.
+  starts charging a free id gets a refusal instead of a payment. A 502 or 503
+  is retried once after a second, as before, and the request carries the
+  MCP's `blockrun-mcp/<version>` User-Agent.
 
 ## 0.56.5
 
