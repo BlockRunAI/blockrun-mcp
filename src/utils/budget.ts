@@ -32,6 +32,26 @@ function coerceCost(estimatedCost: unknown): number {
   return finiteCost(estimatedCost) ?? 0;
 }
 
+// Headroom held above in-flight estimates for SDK signing ceilings (see
+// maxCostPerCallFor), per ledger and per agent entry. Kept OUT of `spent` on
+// purpose: `spent` is the ledger the report shows and the tests pin to the
+// micro-dollar, and adding then removing a hold there leaves float residue in
+// it ((c + h + x) - (c + h) !== x). A hold is not spend — it is a promise not
+// to admit what an in-flight call may still sign — so it lives beside the
+// ledger and every gate below counts both. WeakMaps, like operatorCeilings
+// and revokedLedgers: no field on BudgetState for a tool to write.
+const signingHolds = new WeakMap<object, number>();
+
+function heldOf(owner: object): number {
+  return signingHolds.get(owner) ?? 0;
+}
+
+function addHold(owner: object, usd: number): void {
+  const next = heldOf(owner) + usd;
+  // Snap the residue of add-then-remove to zero; a hold is never negative.
+  signingHolds.set(owner, next > 1e-12 ? next : 0);
+}
+
 export function checkBudget(
   budget: BudgetState,
   agentId?: string,
@@ -57,8 +77,9 @@ export function checkBudget(
 
   // Check global limit first. Use the next-call estimate so a budget cannot be
   // exceeded by one final paid request.
-  if (cost > 0 && budget.limit !== null && budget.spent + cost > budget.limit + EPSILON) {
-    const remaining = Math.max(0, budget.limit - budget.spent);
+  const held = heldOf(budget);
+  if (cost > 0 && budget.limit !== null && budget.spent + held + cost > budget.limit + EPSILON) {
+    const remaining = Math.max(0, budget.limit - budget.spent - held);
     return {
       allowed: false,
       reason: `Global budget limit ${formatUsd(budget.limit)} would be exceeded (${formatUsd(budget.spent)} spent, ${formatUsd(remaining)} remaining, next call estimated ${formatUsd(cost)})`,
@@ -68,8 +89,9 @@ export function checkBudget(
   // Check per-agent limit
   if (agentId) {
     const agentBudget = budget.agents.get(agentId);
-    if (cost > 0 && agentBudget && agentBudget.spent + cost > agentBudget.limit + EPSILON) {
-      const remaining = Math.max(0, agentBudget.limit - agentBudget.spent);
+    const agentHeld = agentBudget ? heldOf(agentBudget) : 0;
+    if (cost > 0 && agentBudget && agentBudget.spent + agentHeld + cost > agentBudget.limit + EPSILON) {
+      const remaining = Math.max(0, agentBudget.limit - agentBudget.spent - agentHeld);
       return {
         allowed: false,
         reason: `Agent "${agentId}" budget ${formatUsd(agentBudget.limit)} would be exceeded (${formatUsd(agentBudget.spent)} spent, ${formatUsd(remaining)} remaining, next call estimated ${formatUsd(cost)})`,
@@ -97,14 +119,28 @@ export function checkBudget(
  *   finally { gate.release(); }
  *
  * release() is idempotent and a no-op when the reservation was denied.
+ *
+ * `maxCostPerCall()` is the most an @blockrun/llm client may sign for this
+ * call — pass it as the client's `maxCostPerCall`. See maxCostPerCallFor()
+ * below for the rule; calling it also HOLDS the headroom it grants, and
+ * release() gives that back with the estimate.
  */
 export function reserveBudget(
   budget: BudgetState,
   agentId?: string,
   estimatedCost: number = 0.001,
-): { allowed: boolean; reason?: string; release: () => void } {
+): Reservation {
   const check = checkBudget(budget, agentId, estimatedCost);
-  if (!check.allowed) return { allowed: false, reason: check.reason, release: () => {} };
+  if (!check.allowed) {
+    return {
+      allowed: false,
+      reason: check.reason,
+      release: () => {},
+      // Never reached by a caller that honours `allowed`; the smallest limit
+      // the SDK accepts, so a caller that does not still cannot pay.
+      maxCostPerCall: () => MIN_MAX_COST_PER_CALL_USD,
+    };
+  }
 
   // Finite: checkBudget refused anything else.
   const cost = coerceCost(estimatedCost);
@@ -113,6 +149,9 @@ export function reserveBudget(
   if (agentBudget) agentBudget.spent += cost;
 
   let released = false;
+  // Headroom held above the estimate for the signing ceiling, once asked for.
+  let held = 0;
+  let ceiling: number | null = null;
   return {
     allowed: true,
     release: () => {
@@ -120,12 +159,145 @@ export function reserveBudget(
       released = true;
       budget.spent -= cost;
       if (agentBudget) agentBudget.spent -= cost;
+      if (held > 0) {
+        addHold(budget, -held);
+        if (agentBudget) addHold(agentBudget, -held);
+      }
+    },
+    maxCostPerCall: () => {
+      if (ceiling !== null) return ceiling;
+      if (released) return (ceiling = MIN_MAX_COST_PER_CALL_USD);
+      const grant = maxCostPerCallFor(budget, agentBudget, cost);
+      held = grant.heldUsd;
+      if (held > 0) {
+        addHold(budget, held);
+        if (agentBudget) addHold(agentBudget, held);
+      }
+      return (ceiling = grant.maxCostPerCallUsd);
     },
   };
 }
 
 /** Reservation handle returned by reserveBudget(). */
-type Reservation = { allowed: boolean; reason?: string; release: () => void };
+export type Reservation = {
+  allowed: boolean;
+  reason?: string;
+  release: () => void;
+  /** The SDK `maxCostPerCall` for this call, in USD. Idempotent. See maxCostPerCallFor. */
+  maxCostPerCall: () => number;
+};
+
+// ---------------------------------------------------------------------------
+// maxCostPerCall — what an SDK client may sign for one call
+// ---------------------------------------------------------------------------
+//
+// THE GAP (item 6 of an outside threat model). On the SDK-driven paths —
+// search, exa, markets, rpc, defi, phone, modal, the on-chain stock price,
+// Base images, chat on LLMClient / SolanaLLMClient / AnthropicClient, and the
+// Polymarket fund fee — the SDK read the 402 and signed WHATEVER amount it
+// asked for, while this server's ledger booked its own estimate. The manual-402
+// tools (video, music, speech, realface, Solana image) check the quote against
+// the estimate before they sign (assertQuoteNearEstimate) and re-reserve it
+// against the budget (reReserveIfHigher); the SDK paths had neither, so a
+// gateway (or anything answering as one) quoting 10x was paid silently and
+// booked at 1x.
+//
+// @blockrun/llm 4.6 takes `maxCostPerCall` on every client and refuses any
+// payment above it with SpendLimitError, before signing. This is the value.
+//
+// THE RULE: min(tolerance ceiling, estimate + free budget headroom), where
+//
+//   tolerance ceiling = max(estimate x QUOTE_TOLERANCE_RATIO,
+//                           estimate + QUOTE_TOLERANCE_FLOOR_USD)
+//
+// is EXACTLY the largest quote assertQuoteNearEstimate lets a manual-402 tool
+// sign (it passes a quote when ratio <= 1.5 OR the excess <= $0.02), so both
+// kinds of path refuse the same quotes; and
+//
+//   free budget headroom = what is left under BLOCKRUN_BUDGET_LIMIT / the
+//                          session cap and under the agent's delegated cap,
+//                          AFTER every in-flight reservation, this one's
+//                          estimate included,
+//
+// so a quote the budget cannot cover is refused unsigned, as reReserveIfHigher
+// refuses it on the manual paths.
+//
+// WHY THE TOLERANCE APPLIES WITH NO BUDGET. An unlimited budget is not an
+// instruction to pay any quote: the tolerance exists because the estimators
+// are verified against live 402s (`npm run verify:prices`) and the honest
+// quotes sit far inside it, while a repriced or substituted call does not.
+// It does not break legitimate variance: every estimate on these paths is
+// built as an UPPER bound — the path tools reserve base + a $0.002 fee the
+// gateway charges as $0.001-$0.002, chat reserves the tier's priciest member
+// at 2 chars/token with the full max_tokens and the platform fee, images
+// carry IMAGE_QUOTE_BUFFER — so a real quote lands at or under the estimate,
+// and the ceiling adds 50% (or $0.02, for the sub-cent calls) on top.
+//
+// WHY THE HEADROOM IS HELD, NOT JUST READ. The MCP SDK runs tool calls
+// concurrently. Two calls that each READ the same $0.30 of free budget could
+// each be allowed to sign $0.30 over their estimates — $0.60 against a cap
+// with $0.30 left. So the headroom granted above the estimate is HELD
+// (signingHolds, beside `spent`) until release(), and every gate counts it
+// like an in-flight estimate. It only ever holds what is free — granting less
+// never refuses this call, it lowers its ceiling — and a concurrent call sees
+// it the way it already sees in-flight estimates.
+// This is the tightest rule that is sound: any lower and an honest quote
+// within the published tolerance is refused; any higher and either a quote
+// the manual paths would refuse is signed, or two calls together can sign
+// past the cap.
+//
+// A $0 estimate is a free call. It gets the smallest limit the SDK accepts
+// (one USDC micro-unit), so a free path that met a 402 could not pay it; the
+// wallet rails route free chat through utils/free-chat.ts, which cannot sign
+// at all, and the account rail has no x402 for the limit to apply to.
+
+/** The smallest `maxCostPerCall` the SDK accepts: one USDC micro-unit. */
+export const MIN_MAX_COST_PER_CALL_USD = 0.000001;
+
+/** The largest quote assertQuoteNearEstimate lets through for `estimateUsd`. */
+export function quoteToleranceCeiling(estimateUsd: number): number {
+  if (!(estimateUsd > 0)) return 0;
+  return Math.max(estimateUsd * QUOTE_TOLERANCE_RATIO, estimateUsd + QUOTE_TOLERANCE_FLOOR_USD);
+}
+
+/** Down to a whole USDC micro-unit, so the SDK's own rounding cannot add one. */
+function floorMicroUsd(usd: number): number {
+  return Math.floor(usd * 1e6 + 1e-6) / 1e6;
+}
+
+/**
+ * The ceiling for a call whose estimate `reservedUsd` is ALREADY in
+ * `budget.spent` (and in `agentBudget.spent`): the `maxCostPerCall` to pass
+ * and the headroom above the estimate the caller must hold to make it sound.
+ * Pure — reserveBudget().maxCostPerCall() is the one caller that holds it.
+ */
+export function maxCostPerCallFor(
+  budget: BudgetState,
+  agentBudget: AgentBudget | undefined,
+  reservedUsd: number,
+): { maxCostPerCallUsd: number; heldUsd: number } {
+  if (!(reservedUsd > 0) || !Number.isFinite(reservedUsd)) {
+    return { maxCostPerCallUsd: MIN_MAX_COST_PER_CALL_USD, heldUsd: 0 };
+  }
+  let headroom = quoteToleranceCeiling(reservedUsd) - reservedUsd;
+  if (budget.limit !== null) headroom = Math.min(headroom, budget.limit - budget.spent - heldOf(budget));
+  if (agentBudget) headroom = Math.min(headroom, agentBudget.limit - agentBudget.spent - heldOf(agentBudget));
+  if (!(headroom > 0)) headroom = 0;
+  const maxCostPerCallUsd = Math.max(MIN_MAX_COST_PER_CALL_USD, floorMicroUsd(reservedUsd + headroom));
+  // Hold exactly what the ceiling can spend above the estimate (never less
+  // than zero: flooring can put the ceiling a fraction of a micro-unit under
+  // the estimate itself).
+  return { maxCostPerCallUsd, heldUsd: Math.max(0, maxCostPerCallUsd - reservedUsd) };
+}
+
+/**
+ * The same ceiling for a caller with no ledger to hold it against (the
+ * Polymarket fund fee when it is wired without a budget): the tolerance alone.
+ */
+export function maxCostPerCallUnbudgeted(estimateUsd: number): number {
+  if (!(estimateUsd > 0)) return MIN_MAX_COST_PER_CALL_USD;
+  return Math.max(MIN_MAX_COST_PER_CALL_USD, floorMicroUsd(quoteToleranceCeiling(estimateUsd)));
+}
 
 /**
  * When the REAL settled price (from a 402 quote) exceeds the estimate already

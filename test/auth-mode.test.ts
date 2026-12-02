@@ -301,11 +301,11 @@ test("API-key mode never provisions a wallet", async () => {
 
   // Every client factory, plus the status path behind blockrun://wallet.
   wallet.getClient();
-  wallet.buildClient();
-  wallet.buildClientWithTimeout(1_000);
-  wallet.getImageClient();
-  wallet.getPriceClient();
-  wallet.getAnthropicClient();
+  wallet.buildClient(0.05);
+  wallet.buildClientWithTimeout(1_000, 0.05);
+  wallet.getImageClient(0.05);
+  wallet.getPriceClient(true, 0.05);
+  wallet.getAnthropicClient(0.05);
   const info = await wallet.getWalletInfo();
 
   assert.deepEqual(walletFiles(), before, "no key file may appear under ~/.blockrun");

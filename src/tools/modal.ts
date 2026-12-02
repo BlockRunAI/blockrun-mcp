@@ -240,7 +240,7 @@ Full pricing tables + GPU details in the \`modal\` skill.`,
           if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
           // Dedicated client whose timeout covers a long synchronous exec, without
           // lengthening the 60s timeout the shared getClient() gives every other tool.
-          const client = buildClientWithTimeout(modalTimeoutMs(body)) as unknown as RawClient;
+          const client = buildClientWithTimeout(modalTimeoutMs(body), gate.maxCostPerCall()) as unknown as RawClient;
           const endpoint = `/v1/modal/${cleanPath}`;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawPost(client, endpoint, body ?? {});

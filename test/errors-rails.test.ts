@@ -20,7 +20,7 @@ import { test, mock, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 let apiKeyMode = false;
-let chain: "base" | "solana" = "solana";
+let chain: "base" | "solana" | "arc" = "solana";
 let getChainCalls = 0;
 mock.module("../src/utils/auth.js", {
   namedExports: { isApiKeyMode: () => apiKeyMode },
@@ -192,20 +192,46 @@ test("afterPayment does not override the gateway's uncharged marker or a client 
 // exa.ts grew this for the SDK's exact post-payment 402 text; defi.ts hits the
 // same gateway behaviour (neither route releases the nonce on 5xx). One helper,
 // two callers, one wording.
+//
+// Since @blockrun/llm 4.1 the replay is its own TYPE (PaymentReplayError,
+// code PAYMENT_REPLAY) and the sentence the hedge used to match is gone, so
+// the hedge keys on the type. These are the REAL 4.6.1 classes, built by the
+// SDK's own helper, not a look-alike: a rename in the SDK fails here.
 
-const SDK_REJECTED = "Payment was rejected. Check your wallet balance.";
+const { paymentRejectedErrorFromBody, PaymentError } = await import("@blockrun/llm");
+const REPLAY = paymentRejectedErrorFromBody({ code: "PAYMENT_REPLAY", message: "Payment authorization already used" }, 402);
 
-test("basePaymentReplayHedge: Base only, exact SDK text only, names the upstream", () => {
+test("basePaymentReplayHedge: Base/Arc only, PaymentReplayError only — by type, not by text — names the upstream", () => {
+  assert.equal(REPLAY.name, "PaymentReplayError", "the SDK built a replay error");
   chain = "base";
-  const hedge = basePaymentReplayHedge(SDK_REJECTED, "DefiLlama");
+  const hedge = basePaymentReplayHedge(REPLAY, "DefiLlama");
   assert.match(hedge, /DefiLlama/);
   assert.match(hedge, /nothing was settled/);
-  assert.match(hedge, /retry the call once/);
-  assert.equal(basePaymentReplayHedge(`${SDK_REJECTED} extra`, "DefiLlama"), "");
-  assert.equal(basePaymentReplayHedge("API error after payment: 502", "DefiLlama"), "");
+  assert.match(hedge, /retrying once/);
+  // A plain refusal is not a replay, and the old 3.x sentence means nothing now.
+  assert.equal(basePaymentReplayHedge(new PaymentError("Payment rejected by gateway: insufficient_funds"), "DefiLlama"), "");
+  assert.equal(basePaymentReplayHedge(new Error("Payment was rejected. Check your wallet balance."), "DefiLlama"), "");
+  assert.equal(basePaymentReplayHedge(new Error("API error after payment: 502"), "DefiLlama"), "");
+  // Same text, wrong type: the classifier reads the type, not the prose.
+  assert.equal(basePaymentReplayHedge(new Error(REPLAY.message.replace("PAYMENT_REPLAY", "")), "DefiLlama"), "");
+  chain = "arc";
+  assert.match(basePaymentReplayHedge(REPLAY, "DefiLlama"), /On Arc/);
   chain = "solana";
-  assert.equal(basePaymentReplayHedge(SDK_REJECTED, "DefiLlama"), "");
+  assert.equal(basePaymentReplayHedge(REPLAY, "DefiLlama"), "");
   apiKeyMode = true;
   chain = "base";
-  assert.equal(basePaymentReplayHedge(SDK_REJECTED, "DefiLlama"), "");
+  assert.equal(basePaymentReplayHedge(REPLAY, "DefiLlama"), "");
+});
+
+test("formatError on bare 4.6.1 payment texts: a replay or a refused redirect is never 'fund your wallet'", () => {
+  chain = "base";
+  const replay = formatError(REPLAY.message);
+  assert.match(replay, /MAY have been charged/);
+  assert.doesNotMatch(replay, /needs funding|Send USDC/);
+  const redirect = formatError("Refused a 307 redirect from https://blockrun.ai/api/v1/exa/search: it points to https://evil.example, not the request's origin https://blockrun.ai. The payment was not sent to evil.example.");
+  assert.match(redirect, /MAY have gone through/);
+  assert.doesNotMatch(redirect, /needs funding|Send USDC/);
+  // The SDK's refusals before signing say so, and get no funding footer.
+  const lifetime = formatError("Refusing to sign: the payment asks for an authorization valid for 86400 seconds, outside the 1-3600s this SDK signs. Nothing was signed or sent.");
+  assert.doesNotMatch(lifetime, /needs funding|Send USDC/);
 });

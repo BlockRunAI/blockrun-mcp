@@ -19,13 +19,21 @@
 // SDK discards the code), so it HEDGES on Base instead of prescribing funding
 // — and says nothing extra on the other two rails, where the sentence means
 // what it says.
+//
+// @blockrun/llm 4.1 stopped discarding the body: the replay is now its own
+// type, PaymentReplayError (code PAYMENT_REPLAY), and every other refusal
+// says "Payment rejected by gateway: <reason>". The 3.x sentence above no
+// longer exists, so these cases throw the REAL 4.6.1 errors, built by the
+// SDK's own helper. The ambiguity is resolved by the type: a replay says the
+// first send MAY have settled and is booked as a precaution, and on Base the
+// Exa-specific reading is added; a plain refusal is not hedged at all.
 import { test, mock, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import type { BudgetState } from "../src/types.js";
 
 let apiKeyMode = false;
 let chain: "base" | "solana" = "base";
-let walletThrows: Error | null = null;
+let walletThrows: unknown = null;
 const stubClient = {
   getWithPaymentRaw: async () => { throw new Error("exa never GETs"); },
   requestWithPaymentRaw: async () => { if (walletThrows) throw walletThrows; return { results: [] }; },
@@ -65,8 +73,10 @@ mock.module("../src/utils/http.js", {
 
 const { registerExaTool } = await import("../src/tools/exa.js");
 
-// The SDK's exact text — the only signal the tool gets.
-const SDK_REJECTED = "Payment was rejected. Check your wallet balance.";
+// What the SDK (4.6.1) throws for the replay, and for a plain refusal.
+const { paymentRejectedErrorFromBody, PaymentError } = await import("@blockrun/llm");
+const replay = () => paymentRejectedErrorFromBody({ code: "PAYMENT_REPLAY", message: "Payment authorization already used" }, 402);
+const SDK_REJECTED = "Payment rejected by gateway: insufficient_funds";
 
 type Handler = (args: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean }>;
 function harness() {
@@ -83,28 +93,31 @@ function harness() {
 
 beforeEach(() => { apiKeyMode = false; chain = "base"; walletThrows = null; accountThrows = null; });
 
-test("Base rail: the SDK's post-payment rejection is hedged — it may be a replay after an upstream Exa error, not an empty wallet", async () => {
-  walletThrows = new Error(SDK_REJECTED);
+test("Base rail: a replayed payment is hedged — it may be a replay after an upstream Exa error, not an empty wallet — and booked as a precaution", async () => {
+  walletThrows = replay();
   const { call, budget } = harness();
   const res = await call({ path: "search", body: { query: "fed" } });
   const text = res.content.map((p) => p.text ?? "").join("\n");
   assert.equal(res.isError, true);
-  assert.match(text, /Payment was rejected/, "the SDK's own words stay — it MAY be a real rejection");
+  assert.match(text, /PAYMENT_REPLAY/, text);
+  assert.match(text, /MAY have been charged/, "a replay is never 'nothing was charged' on its own");
   assert.match(text, /upstream|Exa/i, text);
   assert.match(text, /nothing (was )?settled|not charged|no charge/i, text);
   assert.match(text, /retry/i, text);
   assert.match(text, /status|report/i, "point at a wallet action that exists (blockrun_wallet has no \"balance\")");
-  assert.equal(budget.spent, 0, "a rejected call books nothing");
+  assert.doesNotMatch(text, /needs funding|Send USDC/, "not a balance problem");
+  assert.match(text, /booked against your budget as a precaution/, text);
+  assert.ok(budget.spent > 0, "the first send may have settled: booked, not $0");
 });
 
-test("Solana rail: no hedge — the Solana client does not retry a 502 with a burned nonce", async () => {
+test("Solana rail: no route hedge — the Solana client does not retry a 502 with a burned nonce", async () => {
   chain = "solana";
-  walletThrows = new Error(SDK_REJECTED);
+  walletThrows = new PaymentError(SDK_REJECTED);
   const { call } = harness();
   const res = await call({ path: "search", body: { query: "fed" } });
   const text = res.content.map((p) => p.text ?? "").join("\n");
   assert.equal(res.isError, true);
-  assert.match(text, /Payment was rejected/);
+  assert.match(text, /Payment rejected by gateway/);
   assert.doesNotMatch(text, /replay|re-sent|resent/i, text);
 });
 
@@ -119,9 +132,11 @@ test("account rail: no hedge — there is no nonce to replay", async () => {
 });
 
 test("Base rail: any other error is untouched by the hedge", async () => {
-  walletThrows = new Error("API error after payment: 502");
-  const { call } = harness();
-  const res = await call({ path: "search", body: { query: "fed" } });
-  const text = res.content.map((p) => p.text ?? "").join("\n");
-  assert.doesNotMatch(text, /replay|re-sent|resent/i, text);
+  for (const err of [new Error("API error after payment: 502"), new PaymentError(SDK_REJECTED), new Error("Payment was rejected. Check your wallet balance.")]) {
+    walletThrows = err;
+    const { call } = harness();
+    const res = await call({ path: "search", body: { query: "fed" } });
+    const text = res.content.map((p) => p.text ?? "").join("\n");
+    assert.doesNotMatch(text, /replay|re-sent|resent/i, text);
+  }
 });

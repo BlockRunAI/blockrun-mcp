@@ -22,6 +22,8 @@ let signed = 0;
 let observedFeeUsd = 0.01; // what the SDK's 402 quote settled at
 let postBehaviour: () => Promise<unknown> = async () => ({ success: true, deposit: { txHash: "0xDEP" } });
 let stateFile: Record<string, unknown> = {};
+/** Every BlockrunClient the fund path constructed, with its options. */
+const ctorOptions: Array<Record<string, unknown>> = [];
 
 class APIError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message); this.name = "APIError"; }
@@ -33,6 +35,7 @@ mock.module("@blockrun/llm", {
     createPaymentPayload: async () => { signed++; return "BASE64"; },
     BlockrunClient: class {
       sessionTotalUsd = 0;
+      constructor(opts: Record<string, unknown>) { ctorOptions.push(opts); }
       getSpending() { return { totalUsd: this.sessionTotalUsd, calls: 1 }; }
       async post() {
         const out = await postBehaviour();
@@ -68,6 +71,7 @@ function freshBudget(limit: number | null = null): BudgetState {
 }
 
 function reset() {
+  ctorOptions.length = 0;
   signed = 0;
   observedFeeUsd = 0.01;
   stateFile = {};
@@ -155,4 +159,52 @@ test("mcp-handler hands the budget ledger to the polymarket registrar", async ()
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../src/mcp-handler.ts", import.meta.url), "utf8");
   assert.match(src, /registerPolymarketTool\(server, budget\)/, "fund's fee is reserved and booked only when the ledger reaches the tool");
+});
+
+// Item 6 (outside threat model): the SDK signs whatever the fee 402 asks. The
+// client now carries this call's ceiling — the reservation's, so a budget that
+// cannot cover a re-priced fee refuses it unsigned; the tolerance alone when no
+// ledger is wired. test/sdk-errors.test.ts runs the refusal itself on the real
+// SpendLimitError; this file mocks @blockrun/llm, so it checks the wiring.
+test("the fee's BlockrunClient carries maxCostPerCall: the tolerance on $0.01, bounded by the budget", async () => {
+  reset();
+  await fundVault({ amount_usd: 5, confirm: true, budget: freshBudget() });
+  assert.equal(ctorOptions.at(-1)?.maxCostPerCall, 0.03, "no cap: $0.01 + the $0.02 tolerance floor");
+  reset();
+  await fundVault({ amount_usd: 5, confirm: true, budget: freshBudget(0.015) });
+  assert.equal(ctorOptions.at(-1)?.maxCostPerCall, 0.015, "a $0.015 cap leaves $0.005 above the fee");
+  reset();
+  await fundVault({ amount_usd: 5, confirm: true });
+  assert.equal(ctorOptions.at(-1)?.maxCostPerCall, 0.03, "no ledger wired: the tolerance alone, never unbounded");
+});
+
+test("a fee refused on the ceiling (SpendLimitError) is a definite refusal: guard cleared, nothing booked, says nothing moved", async () => {
+  reset();
+  // The real class's shape (name + quotedUsd + limitUsd); @blockrun/llm is mocked in this file.
+  postBehaviour = async () => {
+    throw Object.assign(new Error("Refused a $0.100000 payment: it exceeds the per-call limit of $0.030000 (maxCostPerCall). Nothing was signed or sent, and nothing was charged."), {
+      name: "SpendLimitError", quotedUsd: 0.1, limitUsd: 0.03, scope: "call",
+    });
+  };
+  const budget = freshBudget();
+  const res = await fundVault({ amount_usd: 5, confirm: true, budget });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /funding fee/);
+  assert.match(res.text, /\$0\.100000/);
+  assert.match(res.text, /nothing moved, nothing was charged/);
+  assert.doesNotMatch(res.text, /UNKNOWN/);
+  assert.equal(stateFile.pendingFund, undefined, "a refusal before signing the fee must not block the next call");
+  assert.equal(budget.spent, 0);
+});
+
+test("a replayed fee authorization is NOT a definite refusal: the deposit may have been forwarded", async () => {
+  reset();
+  postBehaviour = async () => {
+    throw Object.assign(new Error("Payment authorization already used (PAYMENT_REPLAY)"), { name: "PaymentReplayError", code: "PAYMENT_REPLAY", statusCode: 402 });
+  };
+  const budget = freshBudget();
+  const res = await fundVault({ amount_usd: 5, confirm: true, budget });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /outcome UNKNOWN/i, "a 402 replay is not the 4xx the old rule read as 'nothing moved'");
+  assert.ok(stateFile.pendingFund, "the double-send guard stays armed");
 });

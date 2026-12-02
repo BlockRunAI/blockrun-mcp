@@ -142,7 +142,7 @@ Voice call flow + voice preset details + full body shapes in the \`phone\` skill
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const client = buildClient() as unknown as RawClient;
+          const client = buildClient(gate.maxCostPerCall()) as unknown as RawClient;
           const endpoint = `/v1/${cleanPath}`;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = body !== undefined

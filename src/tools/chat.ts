@@ -14,7 +14,7 @@ import {
   type StreamChatMessage,
 } from "../utils/chat-stream.js";
 import { handleAnthropicNative, isAnthropicModel } from "./chat-anthropic.js";
-import { extractErrorMessage, formatError } from "../utils/errors.js";
+import { extractErrorMessage, formatError, formatThrown } from "../utils/errors.js";
 import {
   MODEL_TIERS,
   FREE_MODEL_TIMEOUT_MS,
@@ -418,7 +418,7 @@ function settledThenFailedText(error: unknown, booking: FailedBooking, tail: str
   const partial = error instanceof AcceptedThenFailedError && error.partialText
     ? `\n\nPartial response received before the failure (${error.partialText.length.toLocaleString("en-US")} chars):\n${error.partialText}`
     : "";
-  return `${formatError(extractErrorMessage(error))}\n\n${what} ${tail}${partial}`;
+  return `${formatThrown(error)}\n\n${what} ${tail}${partial}`;
 }
 const RETRY_CHARGES_AGAIN = 'Retrying will incur a second charge — check blockrun_wallet action:"report" first.';
 
@@ -532,8 +532,15 @@ Run blockrun_models to see all available models with pricing.`,
       // freeClient instead — so an eager buildClient() here was constructed and
       // thrown away on every free call. On Solana that is not free: buildClient()
       // -> buildSolanaClient() -> loadSolanaWallet() scans the home directory.
+      //
+      // Its `maxCostPerCall` is the reservation's ceiling (gate.maxCostPerCall(),
+      // utils/budget.ts): the SDK signs whatever a 402 asks, and the estimate
+      // reserved below is the worst case this call can settle at, so a quote
+      // past the tolerance above it — or past what the budget has left — is
+      // refused unsigned. One ceiling for the whole call, routing loop included:
+      // the loop tries several models under ONE reservation.
       let _llm: ApiClient | undefined;
-      const llm = (): ApiClient => (_llm ??= buildClient());
+      const llm = (): ApiClient => (_llm ??= buildClient(gate.maxCostPerCall()));
 
       // OpenAI-compatible response shaping, forwarded to every call path below.
       const responseFormat = response_format ? ({ type: response_format } as const) : undefined;
@@ -603,7 +610,7 @@ Run blockrun_models to see all available models with pricing.`,
         }
         // Solana without `thinking` falls through to the explicit-model path.
         if (!solanaBlock) return await handleAnthropicNative({
-          client: getAnthropicClient(),
+          client: getAnthropicClient(gate.maxCostPerCall()),
           model,
           message,
           system,
@@ -678,7 +685,7 @@ Run blockrun_models to see all available models with pricing.`,
         // partial text is still the caller's, so it still rides along.
         const text = booking
           ? settledThenFailedText(error, booking, tail)
-          : `${formatError(extractErrorMessage(error))}${partial ? `\n\nPartial response received before the failure (${partial.length.toLocaleString("en-US")} chars):\n${partial}` : ""}`;
+          : `${formatThrown(error)}${partial ? `\n\nPartial response received before the failure (${partial.length.toLocaleString("en-US")} chars):\n${partial}` : ""}`;
         return {
           content: [{ type: "text" as const, text }],
           ...(partial ? { structuredContent: { partial_response: partial } } : {}),
@@ -733,7 +740,7 @@ Run blockrun_models to see all available models with pricing.`,
       // models fail by crawling and there are several of them to fall through.
       // See FREE_MODEL_TIMEOUT_MS for the measurements behind the numbers.
       const freeClient = routingMode === "free"
-        ? freeUnpaid ? unpaidClient(FREE_MODEL_TIMEOUT_MS) : buildClientWithTimeout(FREE_MODEL_TIMEOUT_MS)
+        ? freeUnpaid ? unpaidClient(FREE_MODEL_TIMEOUT_MS) : buildClientWithTimeout(FREE_MODEL_TIMEOUT_MS, gate.maxCostPerCall())
         : null;
       const routingClient = freeClient ?? llm();
       const loopStartedAt = Date.now();
@@ -788,13 +795,16 @@ Run blockrun_models to see all available models with pricing.`,
       // Distinguish "every model rejected" from "we ran out of time" — they need
       // different things from the caller (retry vs. pick a paid model), and a bare
       // last-error would have blamed whichever model happened to be slowest.
-      const errorMessage = deadlineHit
-        ? `The free tier did not answer within ${Math.round(FREE_TIER_DEADLINE_MS / 1000)}s. Free-tier capacity is usually saturated when this happens — retry shortly, or pass an explicit model (or a paid mode) to skip the free tier.`
+      const text = deadlineHit
+        ? formatError(`The free tier did not answer within ${Math.round(FREE_TIER_DEADLINE_MS / 1000)}s. Free-tier capacity is usually saturated when this happens — retry shortly, or pass an explicit model (or a paid mode) to skip the free tier.`)
         : lastError
-          ? extractErrorMessage(lastError)
-          : "All models failed";
+          // By type first: when every model's quote was over this call's
+          // signing ceiling, the last error is a SpendLimitError, and its
+          // sentence says nothing was charged — not "fund your wallet".
+          ? formatThrown(lastError)
+          : formatError("All models failed");
       return {
-        content: [{ type: "text", text: formatError(errorMessage) }],
+        content: [{ type: "text", text }],
         isError: true,
       };
       } finally {

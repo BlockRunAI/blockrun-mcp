@@ -14,7 +14,7 @@
 // reasoning_content string and drops thought signatures in conversion. So
 // claude-* always takes this path and never falls through to routing/fallback.
 import type Anthropic from "@anthropic-ai/sdk";
-import { extractErrorMessage, formatError } from "../utils/errors.js";
+import { extractErrorMessage, formatError, formatThrown } from "../utils/errors.js";
 import { recordActualSpend } from "../utils/budget.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { OBSERVED_GATEWAY_TX_FEE_USD } from "../utils/tx-fee.js";
@@ -297,7 +297,7 @@ function nativeFailedText(error: unknown, usd: number, certainty: "settled" | "u
       : `Note: the payment for this call had been signed and sent before it failed, and this process cannot tell whether the gateway settled it — ` +
         `no settlement receipt came back, and the gateway may settle after the response ends. The reconstructed quote (${amount}) has been recorded ` +
         `against your budget as a precaution; your wallet's on-chain history is the truth.`;
-  return `${formatError(extractErrorMessage(error))}\n\n${what} Retrying will incur a second charge — check blockrun_wallet action:"report" first.`;
+  return `${formatThrown(error)}\n\n${what} Retrying will incur a second charge — check blockrun_wallet action:"report" first.`;
 }
 
 type TextPart = { type: "text"; text: string };
@@ -504,7 +504,7 @@ export async function handleAnthropicNative(args: AnthropicNativeArgs): Promise<
       ? "unknown"
       : classified;
     if (verdict === "none") {
-      return { content: [{ type: "text", text: formatError(extractErrorMessage(error)) }], isError: true };
+      return { content: [{ type: "text", text: formatThrown(error) }], isError: true };
     }
     const usd = failedLedgerUsd();
     recordActualSpend(budget, usd, estimatedCost, agentId);

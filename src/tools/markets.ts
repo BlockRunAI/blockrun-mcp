@@ -139,7 +139,7 @@ Pass query params via 'params' (GET) — a '?' in 'path' is refused before payme
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const llm = buildClient() as unknown as RawClient;
+          const llm = buildClient(gate.maxCostPerCall()) as unknown as RawClient;
           const endpoint = `/v1/pm/${path}`;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = body !== undefined

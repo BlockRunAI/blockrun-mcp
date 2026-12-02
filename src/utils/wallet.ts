@@ -55,12 +55,19 @@ const CHAIN_PREFERENCE_FILES = [
 ];
 
 let _evmClient: LLMClient | null = null;
-let _imageClient: ImageClient | null = null;
-let _priceClient: PriceClient | null = null;
 let _freePriceClient: PriceClient | null = null;
 let _evmWalletInfo: { address: string; privateKey: string; isNew: boolean } | null = null;
 let _solanaClient: SolanaLLMClient | null = null;
-let _anthropicClient: AnthropicClient | null = null;
+
+/**
+ * `maxCostPerCall` for a client that is never meant to pay: one USDC
+ * micro-unit, the smallest limit @blockrun/llm accepts. The shared getClient()
+ * singleton lists models (a free GET); if anything ever routed a paid call
+ * through it, the SDK would refuse the 402 unsigned instead of paying it with
+ * no ceiling. Every client that IS meant to pay is built per call with the
+ * reservation's own ceiling (utils/budget.ts, maxCostPerCallFor).
+ */
+const NEVER_PAYS_MAX_COST_USD = 0.000001;
 
 // The AUTO-pin, written by ensureBothWallets to preserve the chain a user was
 // already on when their second wallet gets provisioned. Deliberately a separate
@@ -343,9 +350,6 @@ const CHAIN_FILE = path.join(BLOCKRUN_DIR, ".chain");
 function resetChainCaches(): void {
   _evmClient = null;
   _solanaClient = null;
-  _anthropicClient = null;
-  _imageClient = null;
-  _priceClient = null;
   _freePriceClient = null;
 }
 
@@ -940,23 +944,30 @@ export function resetSolanaKeyCache(): void {
  * touch a wallet would have had one created, persisted and stored in their
  * keychain on the first paid call. Resolving credentials lazily, inside the
  * branch that needs them, is the whole point.
+ *
+ * `maxCostPerCall` (USD) is the most the client may sign for one payment: a
+ * 402 asking more throws SpendLimitError before anything is signed. It is set
+ * on BOTH rails — the account rail has no x402 for it to apply to, and the SDK
+ * ignores it there — so a credential switch cannot drop it.
  */
-function evmClientOptions(timeout?: number): { apiKey: string } | { privateKey: `0x${string}`; apiUrl?: string } {
+type ClientOptions =
+  | { apiKey: string; maxCostPerCall: number; timeout?: number }
+  | { privateKey: `0x${string}`; apiUrl?: string; maxCostPerCall: number; timeout?: number };
+
+function evmClientOptions(maxCostPerCall: number, timeout?: number): ClientOptions {
   const apiKey = getApiKey();
   // The same EVM key pays on Base and Arc; only the gateway differs. getChain()
   // is consulted on the wallet branch alone, so the account rail never probes.
-  const base = apiKey
-    ? { apiKey }
-    : { privateKey: getOrCreateWalletKey(), ...(getChain() === "arc" ? { apiUrl: ARC_API_URL } : {}) };
-  return (timeout ? { ...base, timeout } : base) as
-    | { apiKey: string }
-    | { privateKey: `0x${string}`; apiUrl?: string };
+  const base: ClientOptions = apiKey
+    ? { apiKey, maxCostPerCall }
+    : { privateKey: getOrCreateWalletKey(), maxCostPerCall, ...(getChain() === "arc" ? { apiUrl: ARC_API_URL } : {}) };
+  return timeout ? { ...base, timeout } : base;
 }
 
-function buildSolanaClient(timeout?: number): SolanaLLMClient {
+function buildSolanaClient(maxCostPerCall: number, timeout?: number): SolanaLLMClient {
   const apiKey = getApiKey();
   if (apiKey) {
-    return new SolanaLLMClient({ apiKey, ...(timeout ? { timeout } : {}) });
+    return new SolanaLLMClient({ apiKey, maxCostPerCall, ...(timeout ? { timeout } : {}) });
   }
   const privateKey = resolveSolanaKey();
   if (!privateKey) {
@@ -979,9 +990,14 @@ function buildSolanaClient(timeout?: number): SolanaLLMClient {
         `or set SOLANA_WALLET_KEY. Nothing was charged.`,
     );
   }
-  return new SolanaLLMClient({ privateKey, ...(timeout ? { timeout } : {}) });
+  return new SolanaLLMClient({ privateKey, maxCostPerCall, ...(timeout ? { timeout } : {}) });
 }
 
+/**
+ * The shared client for FREE reads (the model catalog). It is never meant to
+ * pay, so it carries the never-pays `maxCostPerCall`: a paid call routed
+ * through it by mistake is refused unsigned. Paid calls use buildClient().
+ */
 export function getClient(): ApiClient {
   // On the account rail there is no chain to branch on: both SDK clients resolve
   // to the same api.blockrun.ai base with the same Bearer credential. Returning
@@ -990,17 +1006,17 @@ export function getClient(): ApiClient {
   // spawn a `security` keychain probe, on a machine that was never meant to hold
   // a key at all.
   if (isApiKeyMode()) {
-    if (!_evmClient) _evmClient = new LLMClient(evmClientOptions());
+    if (!_evmClient) _evmClient = new LLMClient(evmClientOptions(NEVER_PAYS_MAX_COST_USD));
     return _evmClient;
   }
   if (getChain() === "solana") {
     if (!_solanaClient) {
-      _solanaClient = buildSolanaClient();
+      _solanaClient = buildSolanaClient(NEVER_PAYS_MAX_COST_USD);
     }
     return _solanaClient;
   }
   if (!_evmClient) {
-    _evmClient = new LLMClient(evmClientOptions());
+    _evmClient = new LLMClient(evmClientOptions(NEVER_PAYS_MAX_COST_USD));
   }
   return _evmClient;
 }
@@ -1016,12 +1032,15 @@ export function getClient(): ApiClient {
  *
  * blockrun_chat also uses this to put a SHORT timeout on the mode:"free"
  * fallback loop — see FREE_MODEL_TIMEOUT_MS. Same mechanism, opposite direction.
+ *
+ * `maxCostPerCall` is required: pass the call's reservation's
+ * `gate.maxCostPerCall()` (utils/budget.ts).
  */
-export function buildClientWithTimeout(timeoutMs: number): ApiClient {
+export function buildClientWithTimeout(timeoutMs: number, maxCostPerCall: number): ApiClient {
   if (!isApiKeyMode() && getChain() === "solana") {
-    return buildSolanaClient(timeoutMs);
+    return buildSolanaClient(maxCostPerCall, timeoutMs);
   }
-  return new LLMClient(evmClientOptions(timeoutMs));
+  return new LLMClient(evmClientOptions(maxCostPerCall, timeoutMs));
 }
 
 /**
@@ -1031,10 +1050,14 @@ export function buildClientWithTimeout(timeoutMs: number): ApiClient {
  * counter, so concurrent calls (the MCP SDK dispatches in parallel) would each
  * read the other's settlement in their delta — over-recording spend and
  * misattributing it across agent_ids.
+ *
+ * Fresh per call is also what lets `maxCostPerCall` (required; the call's
+ * `gate.maxCostPerCall()`) be THIS call's ceiling: the SDK fixes it at
+ * construction.
  */
-export function buildClient(): ApiClient {
-  if (!isApiKeyMode() && getChain() === "solana") return buildSolanaClient();
-  return new LLMClient(evmClientOptions());
+export function buildClient(maxCostPerCall: number): ApiClient {
+  if (!isApiKeyMode() && getChain() === "solana") return buildSolanaClient(maxCostPerCall);
+  return new LLMClient(evmClientOptions(maxCostPerCall));
 }
 
 /**
@@ -1045,33 +1068,33 @@ export function buildClient(): ApiClient {
  * OpenAI-compat `/v1/chat/completions` path (LLMClient.chat/chatCompletion)
  * flattens thinking to a string and drops thought signatures entirely.
  * EVM/Base only: AnthropicClient signs x402 payments with the viem wallet key.
+ *
+ * Built per call (it used to be a process singleton) because `maxCostPerCall`
+ * is fixed at construction and must be this call's ceiling. Construction is
+ * cheap: the official SDK is imported once per process and instantiated on the
+ * first request.
  */
-export function getAnthropicClient(): AnthropicClient {
-  if (!_anthropicClient) {
-    _anthropicClient = new AnthropicClient(evmClientOptions());
-  }
-  return _anthropicClient;
+export function getAnthropicClient(maxCostPerCall: number): AnthropicClient {
+  return new AnthropicClient(evmClientOptions(maxCostPerCall));
 }
 
-export function getImageClient(): ImageClient {
-  if (!_imageClient) {
-    _imageClient = new ImageClient(evmClientOptions());
-  }
-  return _imageClient;
+/** Base image client, built per call for the same reason as getAnthropicClient. */
+export function getImageClient(maxCostPerCall: number): ImageClient {
+  return new ImageClient(evmClientOptions(maxCostPerCall));
 }
 
-export function getPriceClient(requireWallet = true): PriceClient {
+/**
+ * Price client. The free one (crypto / FX / commodity) is shared and cannot
+ * pay; a paid one is built per call with the call's `maxCostPerCall`.
+ */
+export function getPriceClient(requireWallet = true, maxCostPerCall = NEVER_PAYS_MAX_COST_USD): PriceClient {
   if (!requireWallet) {
     if (!_freePriceClient) {
-      _freePriceClient = new PriceClient({ requireWallet: false });
+      _freePriceClient = new PriceClient({ requireWallet: false, maxCostPerCall: NEVER_PAYS_MAX_COST_USD });
     }
     return _freePriceClient;
   }
-
-  if (!_priceClient) {
-    _priceClient = new PriceClient(evmClientOptions());
-  }
-  return _priceClient;
+  return new PriceClient(evmClientOptions(maxCostPerCall));
 }
 
 export type AccountInfo = {

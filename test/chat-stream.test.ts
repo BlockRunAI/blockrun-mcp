@@ -286,6 +286,9 @@ test("settlementOnThrow: the native path (payment inside fetch) judges the statu
   assert.equal(n(sdk(524, "524 status code (no body)")), "unknown");
   assert.equal(n(sdk(500, "500 internal")), "unknown");
   assert.equal(n(sdk(undefined, "Connection error.", new Error("Payment was rejected. Check your wallet balance."))), "none");
+  // @blockrun/llm 4.x no longer writes that sentence: a refused payment is
+  // PaymentError("Payment rejected by gateway: …"), read here by its type.
+  assert.equal(n(sdk(undefined, "Connection error.", Object.assign(new Error("Payment rejected by gateway: insufficient_funds"), { name: "PaymentError" }))), "none");
   assert.equal(n(sdk(undefined, "Request timed out.")), "unknown");
 });
 

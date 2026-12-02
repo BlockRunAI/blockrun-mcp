@@ -132,7 +132,7 @@ Examples:
             const confirm = await confirmSpend(server, { usd: estimatedCost, label: `price · on-chain ${symbol}` });
             if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
             // A fresh client per call, for the same reason blockrun_defi builds one (spend-window attribution).
-            const client = buildClient() as unknown as RawClient;
+            const client = buildClient(gate.maxCostPerCall()) as unknown as RawClient;
             sentUsd = estimatedCost;
             const { data: result, paidUsd } = await rawGet(client, `/v1/stocks/us/price/${encodeURIComponent(symbol)}`);
             recordActualSpend(budget, paidUsd, ledgerFallback(estimatedCost), agent_id);
@@ -180,7 +180,8 @@ Examples:
           // reservation. No-ops when off, sub-threshold, or unsupported by the client.
           const confirm = await confirmSpend(server, { usd: estimatedCost, label: `price · ${category} ${symbol ?? query ?? ""}`.trim() });
           if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
-          const priceClient = getPriceClient(paid);
+          // A paid client carries this call's signing ceiling; the free one cannot pay.
+          const priceClient = paid ? getPriceClient(true, gate.maxCostPerCall()) : getPriceClient(false);
 
           if (action === "price") {
             if (!symbol) throw new Error("symbol is required for action='price'");

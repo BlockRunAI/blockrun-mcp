@@ -1,6 +1,7 @@
 import { getChain } from "./wallet.js";
 import { isApiKeyMode } from "./auth.js";
 import { isExplicitlyUncharged } from "./uncharged.js";
+import { classifySdkPaymentError, sdkPaymentErrorText } from "./sdk-errors.js";
 export { isExplicitlyUncharged };
 
 // Literals rather than PORTAL_CREDITS_URL / PORTAL_ACTIVITY_URL: every handler
@@ -138,7 +139,14 @@ export function formatError(message: string, opts?: { altModels?: string; afterP
   // holding $1,000 to top up, and RealFace's "No payment taken" was not even in
   // the marker list. Telling someone to fund a wallet that was never debited is
   // the same class of wrong as #132, pointed the other way.
-  const isPaymentError = !isPostPaymentClientError && !explicitlyUncharged && (
+  // Two @blockrun/llm 4.x refusals that carry the word "payment" (and, for a
+  // replay, a 402) and are NOT an empty wallet. The tools classify them by
+  // type first (utils/sdk-errors.ts); this is the floor for a caller that has
+  // only the text. PAYMENT_REPLAY is the gateway's code, verbatim in the
+  // SDK's message; the redirect refusal is the SDK's RedirectRefusedError.
+  const isReplay = /\bpayment_replay\b/.test(msgLower);
+  const isRedirectRefusal = /refused a \d{3} redirect from /.test(msgLower);
+  const isPaymentError = !isPostPaymentClientError && !explicitlyUncharged && !isReplay && !isRedirectRefusal && (
     hasStatus("402") ||
     msgLower.includes("balance") ||
     msgLower.includes("insufficient") ||
@@ -207,7 +215,14 @@ export function formatError(message: string, opts?: { altModels?: string; afterP
   const altHint = opts?.altModels ? ` (e.g. ${opts.altModels})` : "";
   let errorText = `Error: ${message}`;
 
-  if (isModelUnavailable) {
+  if (isReplay) {
+    errorText += `\n\nThe gateway refused the payment as already used: the same signed authorization reached it twice, so ` +
+      `the first send MAY have been charged. This is not a balance problem — do not top up because of it. Check ` +
+      `blockrun_wallet action:"report" before retrying: a retry signs a new payment.`;
+  } else if (isRedirectRefusal) {
+    errorText += `\n\nThe gateway answered with a redirect this client refused to follow. If the request carried a payment, ` +
+      `the charge MAY have gone through — check blockrun_wallet action:"report" before retrying.`;
+  } else if (isModelUnavailable) {
     errorText += `\n\nThis model is temporarily unavailable upstream` +
       (opts?.altModels
         ? `. Try a different model${altHint} — it should work right away.`
@@ -271,41 +286,52 @@ export function formatError(message: string, opts?: { altModels?: string; afterP
   return errorText;
 }
 
-// The SDK's text for ANY post-payment 402, body discarded (@blockrun/llm
-// dist/index.js, handlePaymentAndRetryRaw). On the Base rail it has two causes
-// the tool cannot tell apart:
+// The Base replay ambiguity on the exa and defillama routes.
 //
-//   - the wallet really was refused (balance, allowance);
-//   - the upstream answered 5xx, the gateway route returned 502 "Payment was
-//     NOT charged" WITHOUT releasing the payment nonce (the pm route releases;
-//     the exa and defillama routes do not — blockrun src/app/api/v1/exa/
-//     [...path]/route.ts and defillama/[...path]/route.ts), the SDK slept 1s
-//     and re-sent the SAME PAYMENT-SIGNATURE, and rejectReplay answered 402
-//     {code: PAYMENT_REPLAY}. Nothing settled.
+// Traced 2026-09-13 against the gateway: when the upstream answers 5xx, those
+// two routes return 502 "Payment was NOT charged" WITHOUT releasing the
+// payment nonce (the pm route releases; blockrun src/app/api/v1/exa/
+// [...path]/route.ts and defillama/[...path]/route.ts do not). The SDK's raw
+// path sleeps 1s after a 502/503 and re-sends the SAME PAYMENT-SIGNATURE, and
+// the gateway's rejectReplay answers 402 {code: PAYMENT_REPLAY}. Nothing
+// settled on that route — but the agent was told to fund the wallet.
 //
-// formatError sees "balance" and prescribes funding, so a 30-second upstream
-// blip told a $50 wallet to top up. The Solana client has no 502 retry and the
-// account rail has no nonce, so the ambiguity is Base-only — and so is the
-// hedge: on Base the SDK's words stay (it MAY be a real rejection) with the
-// second reading added; elsewhere the sentence means what it says. The real
-// fix is upstream (release the nonce on 5xx, as pm does) or in the SDK
-// (surface the 402 `code`); this is the honest message until then. Shared so
-// exa and defi cannot drift apart on the wording.
-export const SDK_POST_PAYMENT_REJECTION = "Payment was rejected. Check your wallet balance.";
+// Until @blockrun/llm 4.1 the SDK discarded that body and threw "Payment was
+// rejected. Check your wallet balance." for every post-payment 402, so this
+// hedge matched that exact sentence and could only say "this MAY be a
+// replay". 4.1 made the replay its own type (PaymentReplayError,
+// `code: "PAYMENT_REPLAY"`) and gave every other refusal the gateway's reason
+// ("Payment rejected by gateway: …"), so the sentence it matched is gone and
+// the ambiguity it hedged is resolved by the type: utils/sdk-errors.ts says
+// what a replay means on every route (the first send MAY have settled; do not
+// top up), and this adds what is known about these two routes specifically.
+// Base and Arc only — Arc runs the same gateway code and SDK retry; the
+// Solana client does not re-send a paid request after a 502, and the account
+// rail has no nonce.
 
 /**
- * The Base-only second reading of the SDK's post-payment rejection, or "" when
- * the message is anything else, the rail is not Base, or the process bills an
- * account. Append it AFTER formatError's output. `upstream` names the vendor
- * behind the route ("Exa", "DefiLlama") so the sentence says who failed.
+ * The Base/Arc-only addendum for a replayed payment on a route whose 502 does
+ * not release its nonce, or "" when the error is not a PaymentReplayError,
+ * the rail is not Base/Arc, or the process bills an account. Append it AFTER
+ * the error text. `upstream` names the vendor behind the route ("Exa",
+ * "DefiLlama") so the sentence says who failed.
  */
-export function basePaymentReplayHedge(message: string, upstream: string): string {
-  if (message.trim() !== SDK_POST_PAYMENT_REJECTION) return "";
-  // Arc runs the same gateway code and SDK retry as Base, so it shares the
-  // ambiguity; only Solana and the account rail are exempt.
+export function basePaymentReplayHedge(err: unknown, upstream: string): string {
+  if (classifySdkPaymentError(err)?.kind !== "replay") return "";
   const chain = isApiKeyMode() ? null : getChain();
   if (chain === null || chain === "solana") return "";
-  return `\n\nOn ${chain === "arc" ? "Arc" : "Base"} this exact rejection is also what the gateway returns when ${upstream} itself failed (5xx) and the SDK ` +
-    "re-sent the same payment header: in that case nothing was settled and the wallet was never the problem. " +
-    "Check blockrun_wallet action:\"status\" — if it shows funds, retry the call once before topping up.";
+  return `\n\nOn ${chain === "arc" ? "Arc" : "Base"} this replay is what the gateway returns when ${upstream} itself failed (5xx): ` +
+    `its route answers 502 "Payment was NOT charged" without releasing the payment nonce, the SDK re-sent the same payment header, ` +
+    `and the gateway refused it as already used — in that case nothing was settled and the wallet was never the problem. ` +
+    "Check blockrun_wallet action:\"status\" (and action:\"report\") before retrying once.";
+}
+
+/**
+ * formatError for a thrown value rather than a string: @blockrun/llm's typed
+ * payment errors (utils/sdk-errors.ts) get the tool's own sentence, read off
+ * their type; anything else goes through formatError on its message. Use it
+ * wherever the error object is still in hand.
+ */
+export function formatThrown(err: unknown, opts?: { altModels?: string; afterPayment?: boolean }): string {
+  return sdkPaymentErrorText(err) ?? formatError(extractErrorMessage(err), opts);
 }

@@ -94,7 +94,7 @@ Use blockrun_price (free) for plain spot quotes, blockrun_dex (free) for DEX pai
           // concurrent call's settlement landed inside this call's window and
           // was booked to it as "the charge stands" (audit round 4b). Same
           // reason blockrun_chat builds its own.
-          const client = buildClient() as unknown as RawClient;
+          const client = buildClient(gate.maxCostPerCall()) as unknown as RawClient;
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawGet(client, `/v1/defillama/${cleanPath}`);
           recordActualSpend(budget, paidUsd, ledgerFallback(estimatedCost), agent_id);

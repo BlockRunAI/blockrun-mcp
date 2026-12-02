@@ -23,6 +23,11 @@ export function isExplicitlyUncharged(message: string): boolean {
     m.includes("no payment taken") ||
     m.includes("no charge was made") ||
     m.includes("nothing was charged") ||
+    // @blockrun/llm 4.6's refusals before signing: SpendLimitError and the
+    // authorization-lifetime cap. Deliberately not the bare "nothing was
+    // signed" — its PaymentTermsMismatchError says that about a POLL payment
+    // of a job whose submit may already have settled.
+    m.includes("nothing was signed or sent") ||
     m.includes("not charged");
 }
 
