@@ -30,7 +30,9 @@ export type ToolName =
   | "polymarket"
   // blockrun_jobs: collects background video/music jobs. Registered only
   // alongside blockrun_video or blockrun_music (mcp-handler.ts).
-  | "jobs";
+  | "jobs"
+  // blockrun_quote: prices a call before it is made, read-only.
+  | "quote";
 
 // `as const satisfies` keeps the literal tuple type (so the exhaustiveness
 // guard below can see the actual entries) AND rejects any entry that isn't a
@@ -38,7 +40,7 @@ export type ToolName =
 export const ALL_TOOLS = [
   "wallet", "chat", "models", "image", "music", "speech", "video", "realface",
   "search", "exa", "markets", "price", "dex", "modal", "phone", "rpc", "defi",
-  "polymarket_read", "polymarket", "jobs",
+  "polymarket_read", "polymarket", "jobs", "quote",
 ] as const satisfies readonly ToolName[];
 
 // Compile-time guard: if a new ToolName is added to the union but not to
@@ -55,16 +57,18 @@ export const PROFILES: Record<string, ToolName[] | "all"> = {
   // Generative media: image/video/realface plus the other media-generation
   // tools (music, speech), with wallet (funding/balance — media calls cost
   // USDC) and models (discover what's available).
-  media: ["wallet", "models", "image", "video", "realface", "music", "speech", "jobs"],
+  // blockrun_quote rides along in every profile with a paid tool: it prices
+  // a call before it is made, and media/frontier calls are the ones worth it.
+  media: ["wallet", "models", "image", "video", "realface", "music", "speech", "jobs", "quote"],
   // Markets & on-chain data: prediction markets (data + Polymarket trading),
   // realtime prices, DEX/CEX data, DeFi metrics, and raw RPC, plus the wallet
   // for balance/funding.
-  trading: ["wallet", "price", "dex", "markets", "defi", "rpc", "polymarket_read", "polymarket"],
+  trading: ["wallet", "price", "dex", "markets", "defi", "rpc", "polymarket_read", "polymarket", "quote"],
   // Web research & analysis: live search, neural search, Surf's news/SQL,
   // and chat for synthesis, plus wallet and the model catalogue.
-  research: ["wallet", "models", "chat", "search", "exa"],
+  research: ["wallet", "models", "chat", "search", "exa", "quote"],
   // Minimal LLM gateway: just chat + model discovery + wallet.
-  chat: ["wallet", "models", "chat"],
+  chat: ["wallet", "models", "chat", "quote"],
 };
 
 const DEFAULT_PROFILE = "full";

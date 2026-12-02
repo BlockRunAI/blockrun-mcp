@@ -25,7 +25,7 @@ import {
 // withTxFee: music.ts was never in the tx-fee sweep. Live-verified:
 // audio/generations charges $0.1595 against a $0.1575 reserve — short exactly
 // the gateway's $0.002 flat fee.
-const MUSIC_COST = withTxFee(0.1575);
+export const MUSIC_COST = withTxFee(0.1575);
 // Async slow-path polling. MiniMax music takes 1-3 min: fast tracks complete
 // inline (200), slower ones return 202 + poll_url and we poll like blockrun_video.
 const MUSIC_POLL_INTERVAL_MS = 5_000;

@@ -19,6 +19,7 @@ import { pathToolFailure } from "../utils/path-tool-catch.js";
 import { normalizeClassifyPath } from "../utils/path-safety.js";
 import { hasPathTraversal } from "../utils/path-safety.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 
 
 // sandbox/create is priced off the BODY, not the path. Mirrors
@@ -164,6 +165,34 @@ export function modalTimeoutMs(body: unknown): number {
   return clamped * 1000 + MODAL_SLACK_MS;
 }
 
+/** Everything blockrun_modal does before its budget gate (see utils/preflight.ts). */
+export function modalPreflight(args: { path: string; body?: unknown }): Preflight<{ cleanPath: string; body: unknown }> {
+  // sol.blockrun.ai returns 503 for every /v1/modal/* route — the sandbox
+  // backend is Base-only. Probed 2026-08-07 by the dual-chain sweep in
+  // scripts/verify-prices.ts (all six modal probes, create and exec). A
+  // raw 503 reads as "the service is down" rather than "wrong chain", so
+  // say which it is before spending the round trip.
+  // baseOnlyMessage returns null on the ACCOUNT rail: the 503 below is a
+  // property of the SOLANA gateway, and api.blockrun.ai vendors the Base
+  // routes, so an account key reaches Modal normally.
+  const chainBlock = baseOnlyMessage("blockrun_modal");
+  if (chainBlock) return { ok: false, reason: chainBlock };
+  let body = coerceBody(args.body);
+  const cleanPath = args.path.replace(/^\/+/, "").replace(/^v1\/modal\//, "");
+  if (hasPathTraversal(cleanPath)) return { ok: false, reason: `Invalid path '${args.path}'.` };
+  // sandbox/create is priced from gpu + timeout. Normalise the gpu the way
+  // the gateway will (trim) BEFORE estimating and BEFORE sending, so the
+  // reserve, the confirm dialog, the ledger and the wire all describe the
+  // same tier — and refuse a tier the gateway would 400 unpaid, so the
+  // message names the five that exist instead of "API error: 400".
+  if (normalizeClassifyPath(cleanPath).includes("sandbox/create")) {
+    body = normalizeModalCreateBody(body);
+    const badGpu = unsupportedModalGpu(body);
+    if (badGpu) return { ok: false, reason: badGpu };
+  }
+  return { ok: true, usd: estimateModalCost(cleanPath, body), cleanPath, body };
+}
+
 export function registerModalTool(server: McpServer, budget: BudgetState): void {
   server.registerTool(
     "blockrun_modal",
@@ -196,36 +225,12 @@ Full pricing tables + GPU details in the \`modal\` skill.`,
       // line before rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        // sol.blockrun.ai returns 503 for every /v1/modal/* route — the sandbox
-        // backend is Base-only. Probed 2026-08-07 by the dual-chain sweep in
-        // scripts/verify-prices.ts (all six modal probes, create and exec). A
-        // raw 503 reads as "the service is down" rather than "wrong chain", so
-        // say which it is before spending the round trip.
-        // baseOnlyMessage returns null on the ACCOUNT rail: the 503 below is a
-        // property of the SOLANA gateway, and api.blockrun.ai vendors the Base
-        // routes, so an account key reaches Modal normally.
-        const chainBlock = baseOnlyMessage("blockrun_modal");
-        if (chainBlock) {
-          return { content: [{ type: "text", text: formatError(chainBlock) }], isError: true };
+        const pre = modalPreflight({ path, body });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-        body = coerceBody(body);
-        const cleanPath = path.replace(/^\/+/, "").replace(/^v1\/modal\//, "");
-        if (hasPathTraversal(cleanPath)) {
-          return { content: [{ type: "text", text: formatError(`Invalid path '${path}'.`) }], isError: true };
-        }
-        // sandbox/create is priced from gpu + timeout. Normalise the gpu the way
-        // the gateway will (trim) BEFORE estimating and BEFORE sending, so the
-        // reserve, the confirm dialog, the ledger and the wire all describe the
-        // same tier — and refuse a tier the gateway would 400 unpaid, so the
-        // message names the five that exist instead of "API error: 400".
-        if (normalizeClassifyPath(cleanPath).includes("sandbox/create")) {
-          body = normalizeModalCreateBody(body);
-          const badGpu = unsupportedModalGpu(body);
-          if (badGpu) {
-            return { content: [{ type: "text", text: formatError(badGpu) }], isError: true };
-          }
-        }
-        const estimatedCost = estimateModalCost(cleanPath, body);
+        const { cleanPath, usd: estimatedCost } = pre;
+        body = pre.body;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {

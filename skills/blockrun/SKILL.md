@@ -8,7 +8,7 @@ description: |
   TOOLS: blockrun_chat, blockrun_image, blockrun_video, blockrun_music, blockrun_speech,
   blockrun_search, blockrun_exa, blockrun_markets, blockrun_polymarket_read, blockrun_polymarket,
   blockrun_price, blockrun_dex, blockrun_defi, blockrun_rpc, blockrun_phone,
-  blockrun_realface, blockrun_modal, blockrun_models, blockrun_wallet, blockrun_jobs.
+  blockrun_realface, blockrun_modal, blockrun_models, blockrun_wallet, blockrun_jobs, blockrun_quote.
   TRIGGERS: blockrun, x402, use grok, use gpt, use deepseek, compare models, generate image,
   generate video, generate music, text to speech, web search, news search, prediction market,
   crypto price, on-chain data, blockchain rpc, phone call, run code remotely, pay per call
@@ -31,6 +31,7 @@ changed, because each one was a typed copy. Read prices from a live source inste
 | Need | Where |
 |------|-------|
 | Per-token model pricing | `blockrun_models` |
+| What a call will reserve, and whether it fits the budget | `blockrun_quote` — free, before the call |
 | What a call will actually cost | the `402` response — it carries the real amount |
 | Full endpoint catalog with prices | <https://blockrun.ai/llms.txt> (Base) · <https://sol.blockrun.ai/llms.txt> (Solana) |
 
@@ -117,6 +118,7 @@ Deeper wallet, budget and x402 mechanics — including calling the HTTP API dire
 | Run code in a remote container / on a GPU | `blockrun_modal` | Prefer local for normal repo work |
 | Which models exist, and what they cost | `blockrun_models` | |
 | Balance, funding, spend caps | `blockrun_wallet` | |
+| What would this call cost? Can I afford it? | `blockrun_quote` | Free — reserves, signs and sends nothing |
 | A fixed yes/no, choice or score over many items, free | *(no tool)* — `curl api.blockrun.ai/v1/decisions` | Needs a free key; see the `decide` skill. You are the better one-off judge |
 
 The crypto tools overlap heavily. Prefer the free ones (`blockrun_price`, `blockrun_dex`) when
@@ -156,8 +158,11 @@ authoritative** — this list would go stale within a release.
 
 - **Failed requests are not charged.** Settlement happens on success only, so a non-2xx costs
   nothing and retrying after an upstream error is free. Do not let a failure stop you retrying.
-- **Check the balance before an expensive call.** Video generation is the priciest category by
-  a wide margin — a single call can cost more than a thousand chat calls.
+- **Quote before an expensive call.** Video generation is the priciest category by a wide
+  margin — a single call can cost more than a thousand chat calls. `blockrun_quote` with
+  `tool` and the exact `args` returns what that call would reserve (the same figure the spend
+  dialog shows), the most it can sign, whether it fits the session/agent budget, and the
+  wallet balance — for free.
 - **Free before paid.** `blockrun_price` (crypto/FX/commodities), `blockrun_dex`, and the free
   chat tier cost nothing. Reach for them before their paid equivalents.
 - **Set a cap for unattended work.** `blockrun_wallet action: "budget"` sets a session spend

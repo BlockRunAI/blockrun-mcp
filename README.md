@@ -228,10 +228,10 @@ Expose a trimmed tool set so the client loads fewer schemas into context. Pass `
 | Profile | Tools |
 |---------|-------|
 | `full` *(default)* | everything (<!-- br:mcp.tools -->20<!-- /br:mcp.tools --> tools) |
-| `media` | `wallet` `models` `image` `video` `realface` `music` `speech` `jobs` |
-| `trading` | `wallet` `price` `dex` `markets` `defi` `rpc` `polymarket_read` `polymarket` |
-| `research` | `wallet` `models` `chat` `search` `exa` |
-| `chat` | `wallet` `models` `chat` |
+| `media` | `wallet` `models` `image` `video` `realface` `music` `speech` `jobs` `quote` |
+| `trading` | `wallet` `price` `dex` `markets` `defi` `rpc` `polymarket_read` `polymarket` `quote` |
+| `research` | `wallet` `models` `chat` `search` `exa` `quote` |
+| `chat` | `wallet` `models` `chat` `quote` |
 
 `blockrun_surf` was removed in 0.49.0: the gateway has answered every Surf (asksurf.ai) path with 410 since 2026-09-06, so the tool could only ever return an error, and its schema cost every agent context on every turn. Those questions go to `blockrun_price`, `blockrun_defi`, `blockrun_markets` and `blockrun_dex`; the `surf` skill maps each former endpoint to its replacement.
 
@@ -389,6 +389,7 @@ npx -y @blockrun/mcp@latest skills install --to ~/.codex/skills
 | `blockrun_jobs` | Collect a `blockrun_video` / `blockrun_music` job that answered "pending" (it keeps running in the background), or list this session's jobs | free |
 | `blockrun_models` | Live catalogue of every LLM/image/video/music model + pricing | free |
 | `blockrun_wallet` | Balance, spending, agent budgets, setup QR, chain switch | free |
+| `blockrun_quote` | Price any call before making it: the estimate it would reserve (the spend-dialog figure), the most it can sign, whether it fits the session/agent budget, and the wallet balance. Reserves, signs and sends nothing | free |
 
 Flat data prices are the **base**. In wallet mode the gateway adds its flat network fee on top — $0.001 per call on Base today, and the Solana gateway quotes the base alone; the account rail charges no fee. The exact figure is in the `payment-required` header of any unpaid request, which is free to ask for. The server reserves $0.002 for the fee against the budget cap, so the spend-confirmation dialog and the cap reservation run $0.001 high per call by design. The `blockrun_wallet action:"report"` ledger books the observed fee instead ($0.001 on Base, none on Solana or the account rail), or the settled amount when the account rail reports one.
 
@@ -567,6 +568,7 @@ cap trips early rather than late. The source of truth is always
 - **CRITICAL: `blockrun_polymarket` moves REAL user funds** (pUSD on Polygon), separate from the x402 API budget. Never `buy`/`sell`/`redeem` with `confirm:true` unless the user explicitly approved that exact trade; without `confirm` you get a safe dry-run. Discover markets/token IDs with `blockrun_markets` first.
 - **CRITICAL: `blockrun_music` and `blockrun_video` run as background jobs.** A call waits up to `wait_seconds` (default 50) and, if the job is not done, answers `status: "pending"` with a `job_id` — collect it with `blockrun_jobs job_id:"…"`. NEVER re-run the media tool for a pending job: that starts and charges a new one. Base/Arc settle only when the finished result is delivered; Solana music and the account rail bill when the gateway accepts the job — the pending answer states which.
 - **CRITICAL: Before spawning child agents, allocate per-agent budget:** `blockrun_wallet action:"delegate" agent_id:"X" agent_limit:1.00`, then pass `agent_id:"X"` to every downstream call. The child is auto-blocked at zero.
+- **Quote before expensive calls:** `blockrun_quote tool:"video" args:{...}` returns what that exact call would reserve and whether it fits the budget — free, nothing reserved or signed. Use it before video, music, long or frontier chat, and modal sandboxes.
 - **Free tier first for drafts:** `blockrun_chat mode:"free"` (NVIDIA), `blockrun_dex`, `blockrun_price` (crypto/FX/commodity), and `blockrun_models` are $0.
 - **A declined spend confirmation is the user's decision.** Report it and stop — never re-issue the call with a cheaper model, smaller parameters, or split requests to get under their threshold.
 

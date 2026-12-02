@@ -11,7 +11,7 @@ which fails the build when the README card disagrees with a live measurement.
 
 Written 2026-09-01, verified against `@modelcontextprotocol/sdk` 1.29.0. Numbers re-measured
 2026-09-26 for the Seedance video parameter expansion and its review pass, and since kept current
-by `test/schema-tokens.test.ts` (last: 2026-12-02, `blockrun_jobs` and the media `wait_seconds` input).
+by `test/schema-tokens.test.ts` (last: 2026-12-02, `blockrun_jobs` and the media `wait_seconds` input, then `blockrun_quote` joining every profile).
 
 ## Our number
 

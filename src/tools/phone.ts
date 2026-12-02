@@ -19,6 +19,7 @@ import { formatError } from "../utils/errors.js";
 import { pathToolFailure } from "../utils/path-tool-catch.js";
 import { hasPathTraversal, normalizeClassifyPath } from "../utils/path-safety.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 
 
 // Exported for unit tests. Normalizes the slug (drops query/trailing-slash/case)
@@ -57,6 +58,36 @@ export function estimatePhoneCost(rawPath: string, hasBody: boolean): number {
   return PHONE_UNKNOWN_RESERVE_USD;
 }
 
+/** Everything blockrun_phone does before its budget gate (see utils/preflight.ts). */
+export function phonePreflight(args: { path: string; body?: unknown }): Preflight<{ cleanPath: string; body: unknown }> {
+  const body = coerceBody(args.body);
+  const path = args.path;
+  const cleanPath = path.replace(/^\/+/, "").replace(/^v1\//, "");
+  if (hasPathTraversal(cleanPath)) return { ok: false, reason: `Invalid path '${path}'.` };
+  // Pin the namespace. Every sibling passthrough concatenates onto a fixed
+  // prefix (/v1/surf/, /v1/modal/, ...); this tool's prefix is /v1/ itself,
+  // so without this check no traversal was needed to reach another tool's
+  // route: `modal/sandbox/create` (up to $192) ran at the $0.012 unknown
+  // reserve above — past any budget cap, with a confirm dialog quoting the
+  // wrong number. Classify the route the gateway will serve (decoded,
+  // lowercased, query dropped), not the string the caller typed. Kept
+  // AFTER hasPathTraversal so `phone/../modal/...` is still named for what
+  // it is, and BEFORE reserveBudget so a refusal books nothing.
+  if (!/^(phone|voice)\//.test(normalizeClassifyPath(cleanPath))) {
+    return { ok: false, reason: `Invalid path '${path}': blockrun_phone only serves phone/* and voice/* routes.` };
+  }
+  // Only voice/call/{call_id} has a real GET (the free status poll).
+  // Every other phone/* and voice/call GET is the gateway's x402scan
+  // discovery handler: it always answers 402 and ignores the payment, so
+  // a body-less call asked the user to approve up to $5, signed, got
+  // refused, and said "check your wallet balance" to a funded wallet.
+  // Refused here, before any reserve or confirm, naming the fix.
+  if (body === undefined && !/^voice\/call\/[^/]+$/.test(normalizeClassifyPath(cleanPath))) {
+    return { ok: false, reason: `'${cleanPath}' is a POST route: pass a JSON body (use body: {} when it takes no fields). Only voice/call/{call_id} is a GET. Nothing was charged.` };
+  }
+  return { ok: true, usd: estimatePhoneCost(cleanPath, body !== undefined), cleanPath, body };
+}
+
 export function registerPhoneTool(server: McpServer, budget: BudgetState): void {
   server.registerTool(
     "blockrun_phone",
@@ -90,39 +121,12 @@ Voice call flow + voice preset details + full body shapes in the \`phone\` skill
       // line before rawGet/rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        body = coerceBody(body);
-        const cleanPath = path.replace(/^\/+/, "").replace(/^v1\//, "");
-        if (hasPathTraversal(cleanPath)) {
-          return { content: [{ type: "text", text: formatError(`Invalid path '${path}'.`) }], isError: true };
+        const pre = phonePreflight({ path, body });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-        // Pin the namespace. Every sibling passthrough concatenates onto a fixed
-        // prefix (/v1/surf/, /v1/modal/, ...); this tool's prefix is /v1/ itself,
-        // so without this check no traversal was needed to reach another tool's
-        // route: `modal/sandbox/create` (up to $192) ran at the $0.012 unknown
-        // reserve above — past any budget cap, with a confirm dialog quoting the
-        // wrong number. Classify the route the gateway will serve (decoded,
-        // lowercased, query dropped), not the string the caller typed. Kept
-        // AFTER hasPathTraversal so `phone/../modal/...` is still named for what
-        // it is, and BEFORE reserveBudget so a refusal books nothing.
-        if (!/^(phone|voice)\//.test(normalizeClassifyPath(cleanPath))) {
-          return {
-            content: [{ type: "text", text: formatError(`Invalid path '${path}': blockrun_phone only serves phone/* and voice/* routes.`) }],
-            isError: true,
-          };
-        }
-        // Only voice/call/{call_id} has a real GET (the free status poll).
-        // Every other phone/* and voice/call GET is the gateway's x402scan
-        // discovery handler: it always answers 402 and ignores the payment, so
-        // a body-less call asked the user to approve up to $5, signed, got
-        // refused, and said "check your wallet balance" to a funded wallet.
-        // Refused here, before any reserve or confirm, naming the fix.
-        if (body === undefined && !/^voice\/call\/[^/]+$/.test(normalizeClassifyPath(cleanPath))) {
-          return {
-            content: [{ type: "text", text: formatError(`'${cleanPath}' is a POST route: pass a JSON body (use body: {} when it takes no fields). Only voice/call/{call_id} is a GET. Nothing was charged.`) }],
-            isError: true,
-          };
-        }
-        const estimatedCost = estimatePhoneCost(cleanPath, body !== undefined);
+        const { cleanPath, usd: estimatedCost } = pre;
+        body = pre.body;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {

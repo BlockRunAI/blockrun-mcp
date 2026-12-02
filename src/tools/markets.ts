@@ -11,6 +11,7 @@ import { formatError } from "../utils/errors.js";
 import { pathToolFailure } from "../utils/path-tool-catch.js";
 import { hasPathTraversal } from "../utils/path-safety.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { describeDegradedSportsFailure, isDegradedSportsPath, validateMarketRequest } from "../utils/markets-validation.js";
 
@@ -29,6 +30,21 @@ export const MARKETS_PRICE_USD = 0.0095;
 
 function estimateMarketCost(_path: string, _body: unknown): number {
   return MARKETS_PRICE_USD;
+}
+
+/** Everything blockrun_markets does before its budget gate (see utils/preflight.ts). */
+export function marketsPreflight(args: {
+  path: string;
+  params?: Record<string, string>;
+  body?: unknown;
+}): Preflight<{ body: unknown }> {
+  const body = coerceBody(args.body);
+  // `path` is forwarded verbatim into /v1/pm/${path}; a `..` segment would
+  // normalize past the namespace, so reject traversal before billing.
+  if (hasPathTraversal(args.path)) return { ok: false, reason: `Invalid path '${args.path}'.` };
+  const validationError = validateMarketRequest(args.path, args.params, body);
+  if (validationError) return { ok: false, reason: validationError };
+  return { ok: true, usd: estimateMarketCost(args.path, body), body };
 }
 
 export function registerMarketsTool(server: McpServer, budget: BudgetState): void {
@@ -98,17 +114,12 @@ Pass query params via 'params' (GET) — a '?' in 'path' is refused before payme
       // line before rawGet/rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        body = coerceBody(body);
-        // `path` is forwarded verbatim into /v1/pm/${path}; a `..` segment would
-        // normalize past the namespace, so reject traversal before billing.
-        if (hasPathTraversal(path)) {
-          return { content: [{ type: "text", text: formatError(`Invalid path '${path}'.`) }], isError: true };
+        const pre = marketsPreflight({ path, params, body });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-        const validationError = validateMarketRequest(path, params, body);
-        if (validationError) {
-          return { content: [{ type: "text", text: formatError(validationError) }], isError: true };
-        }
-        const estimatedCost = estimateMarketCost(path, body);
+        const estimatedCost = pre.usd;
+        body = pre.body;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {

@@ -4,19 +4,29 @@ import assert from "node:assert/strict";
 import { ALL_TOOLS, PROFILES, knownProfileNames, resolveProfileName, resolveTools } from "../src/profiles.js";
 
 const EXPECTED_COUNTS: Record<string, number> = {
-  full: 20,
-  media: 8,
-  trading: 8,
-  research: 5,
-  chat: 3,
+  full: 21,
+  media: 9,
+  trading: 9,
+  research: 6,
+  chat: 4,
 };
 
-test("ALL_TOOLS has the full 20-tool set", () => {
+test("ALL_TOOLS has the full 21-tool set", () => {
   // 20 until 2026-09-06 (blockrun_surf went with the Surf delisting), 19 until
-  // blockrun_jobs collected background video/music jobs. The number
-  // is pinned against the published brand artifact by brand-numbers.test.ts.
-  assert.equal(ALL_TOOLS.length, 20);
-  assert.equal(new Set(ALL_TOOLS).size, 20, "no duplicates");
+  // blockrun_jobs collected background video/music jobs, 21 with blockrun_quote.
+  // The number is pinned against the published brand artifact by
+  // brand-numbers.test.ts.
+  assert.equal(ALL_TOOLS.length, 21);
+  assert.equal(new Set(ALL_TOOLS).size, 21, "no duplicates");
+});
+
+test("every profile with a paid tool carries blockrun_quote", () => {
+  // Quoting is how an agent prices a call before making it; a profile that
+  // can spend has to be able to ask.
+  for (const name of Object.keys(PROFILES)) {
+    const { tools } = resolveTools(["--profile", name], {});
+    assert.ok(tools.has("quote"), `${name} must include quote`);
+  }
 });
 
 test("resolveProfileName precedence: --profile flag > env > default", () => {
@@ -49,16 +59,16 @@ test("every profile includes wallet (needed to pay)", () => {
   }
 });
 
-test("unknown profile name falls back to full (20 tools)", () => {
+test("unknown profile name falls back to full (21 tools)", () => {
   const { profile, tools } = resolveTools(["--profile", "nonsense"], {});
   assert.equal(profile, "full");
-  assert.equal(tools.size, 20);
+  assert.equal(tools.size, 21);
 });
 
 test("no args → full", () => {
   const { profile, tools } = resolveTools([], {});
   assert.equal(profile, "full");
-  assert.equal(tools.size, 20);
+  assert.equal(tools.size, 21);
 });
 
 test("Object.prototype key names fall back to full instead of crashing", () => {
@@ -67,7 +77,7 @@ test("Object.prototype key names fall back to full instead of crashing", () => {
   for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
     const { profile, tools } = resolveTools(["--profile", name], {});
     assert.equal(profile, "full", `${name} should fall back to full`);
-    assert.equal(tools.size, 20, `${name} should expose all 20 tools`);
+    assert.equal(tools.size, 21, `${name} should expose all 21 tools`);
   }
 });
 

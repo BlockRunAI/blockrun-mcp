@@ -75,6 +75,42 @@ export function equityNotServedMessage(action: string, category: string, market?
     `For other equity coverage, contact hello@blockrun.ai.`;
 }
 
+/**
+ * Everything blockrun_price does before its budget gate (see
+ * utils/preflight.ts). `onchain` marks the one paid route, the on-chain US
+ * stock price; every other call it serves reserves $0. `raw` marks a refusal
+ * the handler returns verbatim instead of through formatError.
+ */
+export function pricePreflight(args: {
+  action: string;
+  category: string;
+  symbol?: string;
+  market?: string;
+}):
+  | { ok: false; reason: string; raw?: boolean }
+  | { ok: true; usd: number; onchain: true; symbol: string }
+  | { ok: true; usd: number; onchain: false } {
+  const { action, category, symbol, market } = args;
+  if (isOnchainStockPrice(action, category, market)) {
+    if (!symbol) return { ok: false, reason: "symbol is required for action='price'" };
+    return { ok: true, usd: withTxFee(ONCHAIN_STOCK_BASE_USD), onchain: true, symbol };
+  }
+  // Equity price/history first — before the market-required refusal, so the
+  // most natural stocks call (no market) gets the real answer in one round
+  // trip instead of a validation error for a route that is not served.
+  if (isPaidPriceCall(action as "price" | "history" | "list", category)) {
+    return { ok: false, reason: equityNotServedMessage(action, category, market), raw: true };
+  }
+  // Re-enable when the equity route returns (see the header): the paid
+  // path is Base-only, so restore `baseOnlyMessage("Paid stock price/history calls")`
+  // here ahead of the reservation.
+  if (category === "stocks" && !market) {
+    return { ok: false, reason: "market is required when category='stocks'" };
+  }
+  // crypto / fx / commodity and the ticker catalog: free.
+  return { ok: true, usd: 0, onchain: false };
+}
+
 export function registerPriceTool(server: McpServer, budget: BudgetState): void {
   server.registerTool(
     "blockrun_price",
@@ -118,10 +154,14 @@ Examples:
       // line before rawGet, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
+        const pre = pricePreflight({ action, category, symbol, market });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: pre.raw ? pre.reason : formatError(pre.reason) }], isError: true };
+        }
         // On-chain US stock price (OCS): the active chain's gateway answers for its own chain.
-        if (isOnchainStockPrice(action, category, market)) {
-          if (!symbol) throw new Error("symbol is required for action='price'");
-          const estimatedCost = withTxFee(ONCHAIN_STOCK_BASE_USD);
+        if (pre.onchain) {
+          const estimatedCost = pre.usd;
+          const onchainSymbol = pre.symbol;
           const gate = reserveBudget(budget, agent_id, estimatedCost);
           if (!gate.allowed) {
             return {
@@ -130,12 +170,12 @@ Examples:
             };
           }
           try {
-            const confirm = await confirmSpend(server, { usd: estimatedCost, label: `price · on-chain ${symbol}` });
+            const confirm = await confirmSpend(server, { usd: estimatedCost, label: `price · on-chain ${onchainSymbol}` });
             if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
             // A fresh client per call, for the same reason blockrun_defi builds one (spend-window attribution).
             const client = buildClient(signingCeiling(gate)) as unknown as RawClient;
             sentUsd = estimatedCost;
-            const { data: result, paidUsd } = await rawGet(client, `/v1/stocks/us/price/${encodeURIComponent(symbol)}`);
+            const { data: result, paidUsd } = await rawGet(client, `/v1/stocks/us/price/${encodeURIComponent(onchainSymbol)}`);
             recordActualSpend(budget, paidUsd, ledgerFallback(estimatedCost), agent_id);
             return {
               content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -147,27 +187,10 @@ Examples:
             gate.release();
           }
         }
-        // Equity price/history first — before the market-required throw, so the
-        // most natural stocks call (no market) gets the real answer in one round
-        // trip instead of a validation error for a route that is not served.
-        const paid = isPaidPriceCall(action, category);
-        if (paid) {
-          return {
-            content: [{ type: "text", text: equityNotServedMessage(action, category, market) }],
-            isError: true,
-          };
-        }
-        // Re-enable when the equity route returns (see the header): the paid
-        // path is Base-only, so restore `baseOnlyMessage("Paid stock price/history calls")`
-        // here ahead of the reservation.
-        if (category === "stocks" && !market) {
-          throw new Error("market is required when category='stocks'");
-        }
-
-        // withTxFee: the gateway charges base + $0.002 (src/utils/tx-fee.ts), so a
-        // paid stock call settles at $0.0030 against a $0.001 base — reserving the
-        // base was 3x short. Free categories (crypto/fx/commodity) stay $0.
-        const estimatedCost = paid ? withTxFee(0.001) : 0;
+        // Everything past the preflight is free: crypto / fx / commodity and the
+        // ticker catalog. Reserved anyway (at $0) so the free path keeps the
+        // same gate shape as the paid one.
+        const estimatedCost = pre.usd;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {
@@ -181,8 +204,8 @@ Examples:
           // reservation. No-ops when off, sub-threshold, or unsupported by the client.
           const confirm = await confirmSpend(server, { usd: estimatedCost, label: `price · ${category} ${symbol ?? query ?? ""}`.trim() });
           if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
-          // A paid client carries this call's signing ceiling; the free one cannot pay.
-          const priceClient = paid ? getPriceClient(true, signingCeiling(gate)) : getPriceClient(false);
+          // The free client: it cannot pay (the one paid route returned above).
+          const priceClient = getPriceClient(false);
 
           if (action === "price") {
             if (!symbol) throw new Error("symbol is required for action='price'");

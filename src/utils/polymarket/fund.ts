@@ -22,7 +22,7 @@ import { maxCostPerCallUnbudgeted, recordActualSpend, reserveBudget } from "../b
 import { classifySdkPaymentError } from "../sdk-errors.js";
 import { parseUsdAmount } from "./amounts.js";
 
-const FUND_FEE_USD = 0.01;
+export const FUND_FEE_USD = 0.01;
 const USDC_DECIMALS = 6;
 /**
  * How long the signed EIP-3009 authorization stays executable, in seconds.

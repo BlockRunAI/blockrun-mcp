@@ -102,6 +102,47 @@ export function checkBudget(
   return { allowed: true };
 }
 
+/** One ledger's state as checkBudget sees it. `remaining` is null when uncapped. */
+export type LedgerHeadroom = {
+  limit: number | null;
+  /** Booked spend plus every in-flight reservation (reserveBudget adds to `spent`). */
+  spent: number;
+  /** Signing headroom held above in-flight estimates (see maxCostPerCallFor). */
+  held: number;
+  remaining: number | null;
+};
+
+/**
+ * What the global ledger and `agentId`'s delegated cap have left, READ-ONLY:
+ * the same `limit - spent - held` checkBudget compares a next call against.
+ * For blockrun_quote, which must report it without reserving anything.
+ * `agent` is null when the id has no delegated cap (its spend is then
+ * bounded by the global ledger alone, as checkBudget treats it).
+ */
+export function budgetHeadroom(
+  budget: BudgetState,
+  agentId?: string,
+): { session: LedgerHeadroom; agent: (LedgerHeadroom & { id: string }) | null; invalidLimitEnv?: string } {
+  const held = heldOf(budget);
+  const session: LedgerHeadroom = {
+    limit: budget.limit,
+    spent: budget.spent,
+    held,
+    remaining: budget.limit === null ? null : Math.max(0, budget.limit - budget.spent - held),
+  };
+  const entry = agentId ? budget.agents.get(agentId) : undefined;
+  const agent = entry && agentId
+    ? {
+        id: agentId,
+        limit: entry.limit,
+        spent: entry.spent,
+        held: heldOf(entry),
+        remaining: Math.max(0, entry.limit - entry.spent - heldOf(entry)),
+      }
+    : null;
+  return { session, agent, ...(budget.invalidLimitEnv !== undefined ? { invalidLimitEnv: budget.invalidLimitEnv } : {}) };
+}
+
 /**
  * Atomically gate AND reserve a call's estimated cost so concurrent in-flight
  * calls can't each pass a stale `spent` and collectively blow past the cap

@@ -18,14 +18,32 @@ import { formatError } from "../utils/errors.js";
 import { pathToolFailure } from "../utils/path-tool-catch.js";
 import { hasPathTraversal } from "../utils/path-safety.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 
 
 // prices/* is $0.001; protocols / protocol/{slug} / chains / yields are $0.005.
-function estimateDefiCost(path: string): number {
+export function estimateDefiCost(path: string): number {
   // withTxFee: gateway charges base + $0.002 (src/utils/tx-fee.ts). Verified live:
   // defillama/protocols base $0.0050 -> charged $0.0070; prices/* $0.001 -> $0.003.
   // Reserving the base was 3x short on prices/*.
   return withTxFee(path.startsWith("prices") ? 0.001 : 0.005);
+}
+
+/** Everything blockrun_defi does before its budget gate (see utils/preflight.ts). */
+export function defiPreflight(args: { path: string }): Preflight<{ cleanPath: string }> {
+  // sol.blockrun.ai does not serve /v1/defillama/* at all — it 404s, which
+  // reaches the agent as a bare "Not Found" with nothing to act on. Probed
+  // 2026-08-07 by the dual-chain sweep in scripts/verify-prices.ts. Fail
+  // fast and name the fix, the way music/video/image/speech already do.
+  // baseOnlyMessage, not a raw getChain() check: it returns null on the
+  // ACCOUNT rail, where there is no chain and api.blockrun.ai does serve
+  // this family (GET /v1/defillama/protocols -> 200, probed 2026-09-05).
+  // A bare chain test would have refused a call that works.
+  const chainBlock = baseOnlyMessage("blockrun_defi (DefiLlama)");
+  if (chainBlock) return { ok: false, reason: chainBlock };
+  const cleanPath = args.path.replace(/^\/+/, "").replace(/^v1\/defillama\//, "").replace(/^api\/v1\/defillama\//, "");
+  if (hasPathTraversal(cleanPath)) return { ok: false, reason: `Invalid path '${args.path}'.` };
+  return { ok: true, usd: estimateDefiCost(cleanPath), cleanPath };
 }
 
 export function registerDefiTool(server: McpServer, budget: BudgetState): void {
@@ -58,23 +76,11 @@ Use blockrun_price (free) for plain spot quotes, blockrun_dex (free) for DEX pai
       // line before rawGet, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        // sol.blockrun.ai does not serve /v1/defillama/* at all — it 404s, which
-        // reaches the agent as a bare "Not Found" with nothing to act on. Probed
-        // 2026-08-07 by the dual-chain sweep in scripts/verify-prices.ts. Fail
-        // fast and name the fix, the way music/video/image/speech already do.
-        // baseOnlyMessage, not a raw getChain() check: it returns null on the
-        // ACCOUNT rail, where there is no chain and api.blockrun.ai does serve
-        // this family (GET /v1/defillama/protocols -> 200, probed 2026-09-05).
-        // A bare chain test would have refused a call that works.
-        const chainBlock = baseOnlyMessage("blockrun_defi (DefiLlama)");
-        if (chainBlock) {
-          return { content: [{ type: "text", text: formatError(chainBlock) }], isError: true };
+        const pre = defiPreflight({ path });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-        const cleanPath = path.replace(/^\/+/, "").replace(/^v1\/defillama\//, "").replace(/^api\/v1\/defillama\//, "");
-        if (hasPathTraversal(cleanPath)) {
-          return { content: [{ type: "text", text: formatError(`Invalid path '${path}'.`) }], isError: true };
-        }
-        const estimatedCost = estimateDefiCost(cleanPath);
+        const { cleanPath, usd: estimatedCost } = pre;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {

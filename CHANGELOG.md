@@ -49,6 +49,51 @@ a second time.
   registering a job, signing or sending anything.
 - `blockrun_jobs` ships in the `full` and `media` profiles, wherever video or
   music is registered. That makes 20 tools.
+### Added — `blockrun_quote`: what a call would cost, before it is made
+
+An agent can now ask "what would this call cost, and can I afford it?" for
+free. `blockrun_quote` takes `tool` (e.g. `"video"`, `"chat"`, `"music"`) and
+the exact `args` it would pass, plus an optional `agent_id`, and returns:
+
+- **`estimate_usd`** — exactly what that tool's handler would reserve at its
+  budget gate for those args, the figure the `BLOCKRUN_CONFIRM_SPEND` dialog
+  shows. $0 for free calls.
+- **`max_usd`** — on the wallet rails (Base, Solana, Arc), the most the call
+  can sign: 1.5x the estimate, or the estimate plus $0.02, whichever is
+  larger. Every paid wallet path refuses a 402 above it unsigned. When the
+  remaining budget is lower, `max_usd_within_budget` says so. On the account
+  rail it is `null`: there is no x402 there, and the call is billed at exact
+  usage.
+- **`budget`** — whether the estimate fits the session cap and the agent's
+  delegated cap right now, what each has left, and the refusal reason if it
+  does not. A read-only check: the ledger is not touched.
+- The active rail and chain, the wallet's USDC balance (read with a 3s
+  timeout, never blocking the quote, and without creating a wallet), and a
+  short per-tool billing note: video on the wallet rails and music on
+  Base/Arc settle only on a delivered result, Solana music and the account
+  rail bill when the job is accepted, chat reserves the worst case and usually
+  settles lower, a modal `timeout` is billed upfront in full.
+
+It never reserves budget, signs, opens the spend dialog or sends anything to
+a paid route. Free tools and actions answer with why they are free;
+`blockrun_polymarket` quotes only its $0.01 fund fee (orders spend your own
+pUSD, not BlockRun's budget).
+
+**Parity is structural, not restated.** `args` are validated with the target
+tool's own registered input schema by the MCP SDK's own parser, so defaults
+and field errors match a real call. Each paid tool's pre-gate logic (its
+unpaid refusals and its reserve) moved into an exported preflight that its
+handler now calls, and the quote calls the same function:
+`chatReserveUsd`, `imagePreflight`, `speechPreflight`, `realfacePreflight`,
+`searchPreflight` (rail-aware: Arc still bills per source), `exaPreflight`,
+`marketsPreflight`, `pricePreflight`, `defiPreflight`, `rpcPreflight`,
+`phonePreflight` and `modalPreflight`; video and music quote the exported
+`estimateVideoCost` and `MUSIC_COST` their handlers reserve.
+`test/quote-parity.test.ts` drives every paid tool's real handler on Base,
+Solana, Arc and the account rail, reads what it reserved off the ledger at the
+spend dialog, and holds the quote to it.
+
+`blockrun_quote` is in every profile, so the server now ships 20 tools.
 
 ## 0.57.0
 

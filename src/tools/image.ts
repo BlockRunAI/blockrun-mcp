@@ -11,6 +11,7 @@ import { classifySdkPaymentError, isSdkPaymentInDoubt, sdkPaymentErrorText } fro
 import { launchTopUp } from "../utils/onramp.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 import { getChain, getImageClient } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -278,6 +279,44 @@ export function estimateCost(model: string, size: string): number {
   return Math.ceil((catalog * IMAGE_QUOTE_BUFFER + IMAGE_TX_FEE_USD) * 1e6) / 1e6;
 }
 
+/** The model blockrun_image uses when the caller names none (generate and edit alike). */
+export const DEFAULT_IMAGE_MODEL = "openai/gpt-image-2";
+
+/**
+ * Everything blockrun_image does before its budget gate that needs no I/O
+ * (see utils/preflight.ts): the edit-mode refusals, then the reserve. The
+ * source images and mask are loaded AFTER this — from a URL or a file — and
+ * a load failure is a refusal too, but not one this can see.
+ */
+export function imagePreflight(args: {
+  action?: "generate" | "edit";
+  model?: string;
+  image?: string | string[];
+  mask?: string;
+  size: string;
+}): Preflight<{ model: string }> {
+  const selectedModel = args.model || DEFAULT_IMAGE_MODEL;
+  const { image, mask } = args;
+  if (args.action === "edit") {
+    if (!image) return { ok: false, reason: "image parameter required for edit action (base64 or URL)" };
+    if (!EDIT_MODELS.has(selectedModel)) return { ok: false, reason: `Image edits support ${[...EDIT_MODELS].join(", ")}` };
+    const sourceImages = Array.isArray(image) ? image : [image];
+    const maxImages = MAX_EDIT_IMAGES_BY_PREFIX[`${selectedModel.split("/")[0]}/`] ?? 1;
+    if (sourceImages.length > maxImages) {
+      return { ok: false, reason: `${selectedModel} accepts at most ${maxImages} source image${maxImages > 1 ? "s" : ""} per edit (got ${sourceImages.length}).` };
+    }
+    if (mask) {
+      if (!MASK_MODELS.has(selectedModel)) {
+        return { ok: false, reason: "mask (inpaint) is supported only by openai/gpt-image-1 and openai/gpt-image-2" };
+      }
+      if (sourceImages.length > 1) {
+        return { ok: false, reason: "mask cannot be combined with multiple source images; send a single image with a mask, or multiple images without a mask" };
+      }
+    }
+  }
+  return { ok: true, usd: estimateCost(selectedModel, args.size), model: selectedModel };
+}
+
 // The Solana gateway routes render synchronously (generation runs 10-180s,
 // then the result is mirrored to GCS before the response returns), so the
 // paid request's timeout must cover the whole render — not just a round-trip.
@@ -439,7 +478,12 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         };
       };
       try {
-        const selectedModel = model || "openai/gpt-image-2";
+        // The edit-mode refusals and the reserve, shared with blockrun_quote.
+        const pre = imagePreflight({ action, model, image, mask, size });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
+        }
+        const selectedModel = pre.model;
 
         // Edit-mode inputs, normalized to data URIs in the branch below and
         // consumed at the shared charge site after the spend confirmation.
@@ -449,42 +493,9 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // mask), for the confirm label — see resolveImageRef.
         const localFiles: string[] = [];
 
-        // Validate the edit action up front (before estimating/charging).
+        // Edit inputs were validated by the preflight; load them now.
         if (action === "edit") {
-          if (!image) {
-            return {
-              content: [{ type: "text", text: formatError("image parameter required for edit action (base64 or URL)") }],
-              isError: true,
-            };
-          }
-          if (!EDIT_MODELS.has(selectedModel)) {
-            return {
-              content: [{ type: "text", text: formatError(`Image edits support ${[...EDIT_MODELS].join(", ")}`) }],
-              isError: true,
-            };
-          }
-          const sourceImages = Array.isArray(image) ? image : [image];
-          const maxImages = MAX_EDIT_IMAGES_BY_PREFIX[`${selectedModel.split("/")[0]}/`] ?? 1;
-          if (sourceImages.length > maxImages) {
-            return {
-              content: [{ type: "text", text: formatError(`${selectedModel} accepts at most ${maxImages} source image${maxImages > 1 ? "s" : ""} per edit (got ${sourceImages.length}).`) }],
-              isError: true,
-            };
-          }
-          if (mask) {
-            if (!MASK_MODELS.has(selectedModel)) {
-              return {
-                content: [{ type: "text", text: formatError("mask (inpaint) is supported only by openai/gpt-image-1 and openai/gpt-image-2") }],
-                isError: true,
-              };
-            }
-            if (sourceImages.length > 1) {
-              return {
-                content: [{ type: "text", text: formatError("mask cannot be combined with multiple source images; send a single image with a mask, or multiple images without a mask") }],
-                isError: true,
-              };
-            }
-          }
+          const sourceImages = Array.isArray(image) ? image! : [image!];
           try {
             const resolved = await Promise.all(sourceImages.map(resolveImageRef));
             const dataUris = resolved.map((r) => r.dataUri);
@@ -506,7 +517,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // Shared charge site: reserve the estimate, confirm the spend, call, and
         // record the real cost — releasing the reservation in finally on every
         // path (including a decline, which charges nothing).
-        const estimatedCost = estimateCost(selectedModel, size);
+        const estimatedCost = pre.usd;
         estimatedCostForCatch = estimatedCost;
         let gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {

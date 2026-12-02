@@ -287,6 +287,30 @@ export function estimateChatCost(
 }
 
 /**
+ * The reserve blockrun_chat takes at its gate for these (schema-parsed) args:
+ * estimateChatCost sized at the prompt AS THE GATEWAY QUOTES IT. The handler
+ * and blockrun_quote both call this, so a quote is the reserve by
+ * construction — on every rail, since the reserve does not depend on one.
+ */
+export function chatReserveUsd(args: {
+  message: string;
+  model?: string;
+  mode?: string;
+  system?: string;
+  max_tokens?: number;
+  thinking?: { budget_tokens: number };
+  messages?: Array<{ role?: string; content: unknown }>;
+}): number {
+  return estimateChatCost(
+    args.max_tokens,
+    args.mode,
+    args.model,
+    args.thinking?.budget_tokens,
+    promptQuoteChars(args.message, args.system, args.messages),
+  );
+}
+
+/**
  * What the ACCOUNT rail is booked at when the response carried no settled cost.
  *
  * api.blockrun.ai bills chat at exact usage, after the response is sent — which
@@ -615,7 +639,7 @@ Run blockrun_models to see all available models with pricing.`,
       // the prompt AS THE GATEWAY QUOTES IT (promptQuoteChars): images at its
       // fixed per-image count, not their JSON or bytes — this reserve is also
       // the ceiling the SDK may sign (signingCeiling(gate)).
-      const estimatedCost = estimateChatCost(max_tokens, mode, model, thinking?.budget_tokens, promptQuoteChars(message, system, messages));
+      const estimatedCost = chatReserveUsd({ message, model, mode, system, max_tokens, thinking, messages });
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails (the
       // real settled cost is booked separately via recordActualSpend).

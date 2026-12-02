@@ -667,7 +667,38 @@ function explainMissingKeyFile(file: string, shown: string): string {
     : `there is no ${shown} to fall back to`;
 }
 
-function ensureEvmWallet() {
+type EvmWalletInfo = { address: string; privateKey: string; isNew: boolean };
+
+function ensureEvmWallet(): EvmWalletInfo {
+  const found = findEvmWallet();
+  if (found) return found;
+
+  // Every store says "absent": mint. The mint is what the SDK's
+  // getOrCreateWallet() would do, minus its plain-write save — see
+  // publishMintedKey for why the write has to be exclusive.
+  const minted = createWallet();
+  const published = publishMintedKey(WALLET_FILE_PATH, minted.privateKey);
+  // An adopted file is read raw; the SDK loader would 0x-prefix it, so do the same.
+  const privateKey = (published.startsWith("0x") ? published : `0x${published}`) as `0x${string}`;
+  _evmWalletInfo = {
+    address: privateKeyToAccount(privateKey).address,
+    privateKey,
+    isNew: true,
+  };
+  console.error(formatWalletCreatedMessage(_evmWalletInfo.address));
+  // Mirror into the keychain so the next process reads it from there instead
+  // of the plaintext file. No-op unless a keychain exists; only strict mode
+  // then retires the file, and only after a verified read-back.
+  persistKey(EVM_KEY_ACCOUNT, privateKey, WALLET_FILE_PATH);
+  return _evmWalletInfo;
+}
+
+/**
+ * The EVM wallet the stores already hold, or null when every one says
+ * "absent" — the lookup half of ensureEvmWallet, which mints only on null.
+ * Throws when the keychain read FAILED (see below): that is not "absent".
+ */
+function findEvmWallet(): EvmWalletInfo | null {
   if (_evmWalletInfo) return _evmWalletInfo;
 
   // The env key outranks everything, matching the SDK's own precedence
@@ -758,24 +789,30 @@ function ensureEvmWallet() {
     }
   }
 
-  // Every store says "absent": mint. The mint is what the SDK's
-  // getOrCreateWallet() would do, minus its plain-write save — see
-  // publishMintedKey for why the write has to be exclusive.
-  const minted = createWallet();
-  const published = publishMintedKey(WALLET_FILE_PATH, minted.privateKey);
-  // An adopted file is read raw; the SDK loader would 0x-prefix it, so do the same.
-  const privateKey = (published.startsWith("0x") ? published : `0x${published}`) as `0x${string}`;
-  _evmWalletInfo = {
-    address: privateKeyToAccount(privateKey).address,
-    privateKey,
-    isNew: true,
-  };
-  console.error(formatWalletCreatedMessage(_evmWalletInfo.address));
-  // Mirror into the keychain so the next process reads it from there instead
-  // of the plaintext file. No-op unless a keychain exists; only strict mode
-  // then retires the file, and only after a verified read-back.
-  persistKey(EVM_KEY_ACCOUNT, privateKey, WALLET_FILE_PATH);
-  return _evmWalletInfo;
+  return null;
+}
+
+/**
+ * The wallet address `chain` pays from (default: the active chain) if that
+ * wallet already exists, else null — never creating one. For read-only
+ * callers (blockrun_quote's balance line): the address getters above mint on
+ * a miss, which is right for a call about to pay and wrong for a question
+ * about what a call would cost. Null in API-key mode (no wallet) and when a
+ * keychain read failed (said elsewhere).
+ */
+export async function existingWalletAddress(chain: PaymentChain = getChain()): Promise<string | null> {
+  if (isApiKeyMode()) return null;
+  try {
+    if (chain === "solana") {
+      if (_solanaWalletInfo) return _solanaWalletInfo.address;
+      const key = resolveSolanaKey();
+      return key ? await solanaPublicKey(key) : null;
+    }
+    // Arc pays from the Base key: one EVM address, two chains.
+    return findEvmWallet()?.address ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Drop the cached EVM wallet. Test seam, mirroring resetSolanaKeyCache(). */
