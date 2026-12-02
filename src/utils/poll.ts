@@ -77,3 +77,42 @@ export function pollDeadline(
 ): number {
   return Math.min(startedAtMs + budgetMs, signedAtMs + authMs - marginMs);
 }
+
+/**
+ * What an async media helper has OBSERVED about a job, for the in-process job
+ * registry (utils/jobs.ts) to show while the tool call has already returned.
+ *
+ * Observation only. Nothing here is read back by the paid flow, so it cannot
+ * change what is signed, booked or released: `chargedAtSubmit` is a fact the
+ * gateway stated on the submit answer (the account rail's 202, Solana's
+ * settled_optimistic), never an inference.
+ */
+export interface AsyncJobProgress {
+  /** The gateway's job id, once the submit answer named one. */
+  jobId?: string;
+  /** The last job status the gateway reported. */
+  status?: string;
+  /**
+   * True: the gateway said this job was billed when it accepted it.
+   * False: the submit was answered and said no such thing (payment-on-completion).
+   * Absent: no submit answer observed yet.
+   */
+  chargedAtSubmit?: boolean;
+}
+
+/**
+ * Hand `progress` to an observer without letting the observer touch the money
+ * flow: a throw from it is swallowed here, so a bug in a status display can
+ * never turn into an escape from a paid poll loop.
+ */
+export function notifyProgress(
+  observer: ((progress: AsyncJobProgress) => void) | undefined,
+  progress: AsyncJobProgress,
+): void {
+  if (!observer) return;
+  try {
+    observer(progress);
+  } catch {
+    // Observation only — see AsyncJobProgress.
+  }
+}

@@ -24,6 +24,8 @@ import { registerPhoneTool } from "./tools/phone.js";
 import { registerRpcTool } from "./tools/rpc.js";
 import { registerDefiTool } from "./tools/defi.js";
 import { registerPolymarketReadTool, registerPolymarketTool } from "./tools/polymarket.js";
+import { registerJobsTool } from "./tools/jobs.js";
+import { JobRegistry } from "./utils/jobs.js";
 import { resolveTools, type ToolName } from "./profiles.js";
 import { registerAppResources } from "./apps.js";
 import { stripJsonSchemaDialect } from "./utils/strip-schema-dialect.js";
@@ -64,6 +66,9 @@ export function initializeMcpServer(
     );
   }
   const modelCache: ModelCache = { models: null };
+  // Background video/music jobs (utils/jobs.ts), one registry per server so
+  // blockrun_jobs sees exactly the jobs its own media tools started.
+  const jobs = new JobRegistry();
 
   const { profile, tools } = resolveTools(profileArgs?.argv, profileArgs?.env);
 
@@ -74,9 +79,9 @@ export function initializeMcpServer(
     chat: () => registerChatTool(server, budget),
     models: () => registerModelsTool(server, modelCache),
     image: () => registerImageTool(server, budget),
-    music: () => registerMusicTool(server, budget),
+    music: () => registerMusicTool(server, budget, jobs),
     speech: () => registerSpeechTool(server, budget),
-    video: () => registerVideoTool(server, budget),
+    video: () => registerVideoTool(server, budget, jobs),
     realface: () => registerRealfaceTool(server, budget),
     search: () => registerSearchTool(server, budget),
     exa: () => registerExaTool(server, budget),
@@ -92,7 +97,12 @@ export function initializeMcpServer(
     // registrar books it like any paid call — without the ledger it was
     // neither reserved nor booked outside the unit test (audit round 4).
     polymarket: () => registerPolymarketTool(server, budget),
+    // How a "pending" video/music answer is collected, so it goes wherever
+    // either of them does — and nowhere else, where it could only list nothing.
+    jobs: () => registerJobsTool(server, jobs),
   };
+  if (tools.has("video") || tools.has("music")) tools.add("jobs");
+  else tools.delete("jobs");
 
   for (const [name, register] of Object.entries(registrars) as [ToolName, () => void][]) {
     if (tools.has(name)) register();

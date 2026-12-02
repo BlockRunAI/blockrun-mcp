@@ -82,7 +82,7 @@ import {
 } from "@blockrun/llm";
 import { fetchWithTimeout } from "./http.js";
 import { ORIGIN_DID_NOT_ANSWER } from "./uncharged.js";
-import { JobFailedError, pollTimeoutFor } from "./poll.js";
+import { JobFailedError, notifyProgress, pollTimeoutFor, type AsyncJobProgress } from "./poll.js";
 import { resolveSolanaKey } from "./wallet.js";
 import { amountToUsd } from "./budget.js";
 import { BilledJobError, retryAfterMs } from "./api-key-call.js";
@@ -344,6 +344,13 @@ export interface SolanaPaidAsyncPostOptions extends PaidRequestHooks {
    * description) so a caller can check WHAT was quoted, not just how much.
    */
   onQuote?: (quotedUsd: number | null, details: ReturnType<typeof extractPaymentDetails>) => void;
+  /**
+   * Observation only (utils/jobs.ts shows it while a media job runs in the
+   * background): the job id and settlement model the submit answer stated,
+   * then every status a poll reports. Never read back, and a throw from it is
+   * swallowed (notifyProgress), so it cannot change what is signed or booked.
+   */
+  onProgress?: (progress: AsyncJobProgress) => void;
 }
 
 type SolanaPaymentContext = {
@@ -652,6 +659,11 @@ export async function solanaPaidAsyncPost(
   const settledAtSubmit =
     (submitResp.headers.get("x-payment-optimistic") || "").toLowerCase() === "true" ||
     submitData.payment_status === "settled_optimistic";
+  notifyProgress(opts.onProgress, {
+    jobId,
+    status: typeof submitData.status === "string" ? submitData.status : undefined,
+    chargedAtSubmit: settledAtSubmit,
+  });
 
   // The gateway keeps a finished job claimable for ~48h; every message that
   // gives up on one must say so, because re-running the tool submits (and
@@ -847,6 +859,7 @@ export async function solanaPaidAsyncPost(
             throw giveUp("The completed job's payment challenge changed the payment amount, recipient or fee payer; refusing to authorize it.", "No charge was made.");
           }
           lastStatus = "completed";
+          notifyProgress(opts.onProgress, { status: lastStatus });
           try {
             paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey);
             paymentSignedAt = Date.now();
@@ -1076,6 +1089,7 @@ export async function solanaPaidAsyncPost(
     // read as the delivered (and billable) result.
     const status = typeof pollData.status === "string" ? pollData.status : undefined;
     if (status) lastStatus = status;
+    if (status) notifyProgress(opts.onProgress, { status });
 
     // A receipt header IS settlement — the USDC moved the moment the gateway
     // wrote it, whatever the body looks like. Return so the caller books it

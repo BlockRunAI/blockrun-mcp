@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Added — video and music answer with a job handle instead of blocking
+
+`blockrun_video` polled for up to 9 minutes (Base) or 15 (Solana), and
+`blockrun_music` for up to ~6, inside one tool call. Many MCP clients give up
+on a tool call after about 60 seconds. The job kept running in this server
+and usually finished, and on Base the finishing poll is what settles the
+payment, but the result went to a call the client had already dropped.
+The money was paid, nothing was delivered, and running the tool again paid
+a second time.
+
+- **Both tools now wait at most `wait_seconds`** (default 50, up to the
+  tool's full budget) once the paid phase starts. A job that finishes in
+  that window is returned exactly as before. One that does not gets a
+  non-error `status: "pending"` answer with a `job_id`, the gateway job id
+  once known, the last gateway status, elapsed time, and where the money
+  stands on that rail. On Base and Arc no charge has been observed until the
+  finished result is delivered. Solana music and the account rail are billed
+  when the gateway accepts the job. The answer tells the agent not to call
+  the tool again and to collect the job with `blockrun_jobs`.
+- **New tool `blockrun_jobs`** returns a job's final result exactly as the
+  tool would have, errors included, or waits up to `wait_seconds` and answers
+  "pending" again. Without `job_id` it lists this session's jobs, so a call
+  the client timed out on can still be found. Reading a job never polls the
+  gateway, signs or books anything. Jobs live in memory: a restarted server
+  forgets them, and only the newest 50 finished jobs are kept.
+- **The payment logic did not change.** The job runs the same handler on its
+  own deadlines: reservation, in-flight tracking, deadlines clamped to the
+  signed authorization, booking at observed settlement, and the error
+  classification. The wait window only decides when the call returns.
+  Nothing is aborted when it ends, and time in the `BLOCKRUN_CONFIRM_SPEND`
+  dialog does not count against it. A decline still returns at once.
+- `blockrun_jobs` ships in the `full` and `media` profiles, wherever video or
+  music is registered. That makes 20 tools.
+
 ## 0.57.0
 
 ### Fixed — the SDK can no longer sign more than a call is allowed to spend

@@ -15,6 +15,7 @@ import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl } from ".
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
+import { defaultJobRegistry, jobHandler, type JobRegistry } from "../utils/jobs.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -49,6 +50,11 @@ export const MUSIC_PAYMENT_AUTH_SECONDS = 600;
 // Settle-side slack: stop polling this far before validBefore so the gateway
 // still has room to settle the poll we just accepted as completed.
 export const MUSIC_AUTH_MARGIN_MS = 60_000;
+// The longest a caller may ask one blockrun_music call to wait (wait_seconds)
+// before it answers with a job handle: the unpaid quote (15s) + the paid
+// submit + the polling budget, the longest any rail can run. The job itself
+// keeps the deadlines above whatever the caller waits.
+export const MUSIC_MAX_WAIT_SECONDS = (15_000 + MUSIC_SUBMIT_TIMEOUT_MS + MUSIC_POLL_BUDGET_MS) / 1000;
 
 type Track = { url: string; duration_seconds?: number; lyrics?: string };
 
@@ -97,14 +103,18 @@ function musicResult(
   };
 }
 
-export function registerMusicTool(server: McpServer, budget: BudgetState): void {
+export function registerMusicTool(server: McpServer, budget: BudgetState, jobs: JobRegistry = defaultJobRegistry): void {
   server.registerTool(
     "blockrun_music",
     {
       description: `Generate music tracks via BlockRun x402 (async, client-polled).
 
 Generates a full-length ~3 minute MP3 track. Takes 1-3 minutes to complete. The
-tool submits the job and, for slower tracks, polls until it is ready. On the
+job is submitted and, for slower tracks, polled in the background. This call
+waits up to wait_seconds (default 50); if the track is not ready it answers
+status "pending" with a job_id while the job keeps running — collect it with
+blockrun_jobs, never by calling blockrun_music again (that starts and charges a
+new job). On the
 Base wallet payment settles only when a finished track is returned — if the
 job fails you are not charged; if this client gives up while a paid request is
 still in flight the gateway may still settle, and the error text says so. On
@@ -127,9 +137,10 @@ Returns a permanent BlockRun-hosted URL.`,
         // pinned to "minimax/music-2.5" are remapped to 2.5+ server-side anyway.
         model: z.enum(["minimax/music-2.5+"]).optional().default("minimax/music-2.5+").describe("Music model to use"),
         agent_id: z.string().optional().describe("Agent identifier for budget tracking and enforcement."),
+        wait_seconds: z.number().int().min(0).max(MUSIC_MAX_WAIT_SECONDS).optional().describe("Seconds to wait for the result before answering \"pending\" with a job_id (default 50, under the ~60s timeout many MCP clients apply). The job runs on either way; collect it with blockrun_jobs."),
       },
     },
-    async ({ prompt, instrumental, lyrics, model, agent_id }) => {
+    jobHandler(jobs, "blockrun_music", MUSIC_MAX_WAIT_SECONDS, async ({ prompt, instrumental, lyrics, model, agent_id }, job) => {
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
       let gate: ReturnType<typeof reserveBudget> | undefined;
@@ -152,7 +163,7 @@ Returns a permanent BlockRun-hosted URL.`,
       // the message must say the charge stands rather than "failed" (D13).
       let bookedUsd: number | null = null;
       const book = (paidUsd: number | null) => {
-        recordActualSpend(budget, paidUsd, MUSIC_COST, agent_id);
+        job.booked(recordActualSpend(budget, paidUsd, MUSIC_COST, agent_id));
         bookedUsd = paidUsd ?? MUSIC_COST;
       };
       try {
@@ -182,6 +193,9 @@ Returns a permanent BlockRun-hosted URL.`,
         // reservation. No-ops when off, sub-threshold, or unsupported by the client.
         const confirm = await confirmSpend(server, { usd: MUSIC_COST, label: `music · ${model}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
+        // The paid phase starts here, and so does the caller's wait clock
+        // (utils/jobs.ts) — after the dialog, which is a human, not the job.
+        job.begin({ model, rail: isApiKeyMode() ? "account" : getChain(), estimateUsd: MUSIC_COST });
 
         const body: Record<string, unknown> = { model, prompt, instrumental };
         if (lyrics?.trim()) body.lyrics = lyrics.trim();
@@ -198,6 +212,7 @@ Returns a permanent BlockRun-hosted URL.`,
             pollIntervalMs: MUSIC_POLL_INTERVAL_MS,
             submitTimeoutMs: MUSIC_SUBMIT_TIMEOUT_MS,
             pollTimeoutMs: MUSIC_POLL_TIMEOUT_MS,
+            onProgress: job.progress,
           });
           book(paidUsd);
           const t = (data as { data?: Array<{ url: string; duration_seconds?: number; lyrics?: string }> }).data?.[0];
@@ -249,6 +264,7 @@ Returns a permanent BlockRun-hosted URL.`,
             // and one reached with a poll in flight books the quote (C32/C37).
             onPaidRequest: () => { paidRequestSent = true; paid.arm(quotedUsd); },
             onPaidResponse: () => paid.settle(),
+            onProgress: job.progress,
           });
           paid.settle();
           jobId = solJobId;
@@ -375,6 +391,8 @@ Returns a permanent BlockRun-hosted URL.`,
           // request carrying the payment header.
           const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url);
           jobId = submitData.id;
+          // Observation only: what a pending answer shows (utils/jobs.ts).
+          job.progress({ jobId, status: submitData.status || "queued", chargedAtSubmit: false });
 
           const startedAt = Date.now();
           // Two independent deadlines, and the loop must respect BOTH. The poll
@@ -426,6 +444,7 @@ Returns a permanent BlockRun-hosted URL.`,
               model?: string;
             };
             lastStatus = pollData.status || lastStatus;
+            job.progress({ status: lastStatus });
 
             // Settlement happens SERVER-SIDE on the first poll the gateway
             // answers "completed" — the USDC is gone the moment we observe it,
@@ -505,7 +524,7 @@ Returns a permanent BlockRun-hosted URL.`,
         //    the failure came after. The ledger must carry it, and the one
         //    thing the caller must not do is "try again".
         if (err instanceof BilledJobError) {
-          recordActualSpend(budget, err.paidUsd, MUSIC_COST, agent_id);
+          job.booked(recordActualSpend(budget, err.paidUsd, MUSIC_COST, agent_id));
           const account = isApiKeyMode();
           const billedTo = account ? "the BlockRun account" : "the Solana wallet";
           const what = err.billing === "billed"
@@ -532,7 +551,10 @@ Returns a permanent BlockRun-hosted URL.`,
         //    settles a completed poll whether or not we are still connected.
         //    Booked and said out loud; the tracker decides, not the chain.
         const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: MUSIC_COST, what: "Music generation", note: reclaim.trim() || undefined });
-        if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
+        if (giveUp) {
+          job.booked(giveUp.bookedUsd);
+          return { content: [{ type: "text", text: giveUp.text }], isError: true };
+        }
         // 5. The gateway said the job failed and nothing was charged — whatever
         //    the upstream text says (MiniMax's is "aborted due to timeout").
         if (err instanceof JobFailedError) {
@@ -560,6 +582,6 @@ Returns a permanent BlockRun-hosted URL.`,
       } finally {
         gate?.release();
       }
-    }
+    }),
   );
 }

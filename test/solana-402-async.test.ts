@@ -882,3 +882,30 @@ test("a paid poll redirected cross-origin is surfaced, not retried until the dea
   assert.equal(polls, 1);
   script = [];
 });
+
+// onProgress feeds the in-process job registry (utils/jobs.ts) what a pending
+// blockrun_video / blockrun_music answer shows. It is observation only: the
+// settlement model it reports is the one the submit stated, and an observer
+// that throws must not change a single request or the result.
+test("onProgress reports the job id, the settlement model the submit stated, and each poll status — and cannot change the flow", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  script = [quote, optimistic202, () => poll("in_progress"), () => ({ status: 200, ok: true, headers: headers(), json: async () => ({ status: "completed", data: [{ url: "https://blockrun.ai/media/t.mp3" }] }) })];
+  const r = await solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, { ...music, onProgress: (p) => { seen.push({ ...p }); } });
+  assert.equal(r.jobId, "aud_1");
+  assert.deepEqual(seen[0], { jobId: "aud_1", status: "queued", chargedAtSubmit: true });
+  assert.deepEqual(seen.slice(1).map((p) => p.status), ["in_progress", "completed"]);
+  const requestsWithObserver = requests.length;
+
+  // Payment-on-completion (video): the submit answered and stated no such thing.
+  requests = []; signaturesCreated = 0; seen.length = 0;
+  script = [quote, () => submit(), () => poll("completed", { data: [{ url: "https://blockrun.ai/media/vid_1.mp4" }] })];
+  await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, onProgress: (p) => { seen.push({ ...p }); } });
+  assert.equal(seen[0].chargedAtSubmit, false);
+
+  // A throwing observer: same requests, same result.
+  requests = []; signaturesCreated = 0;
+  script = [quote, optimistic202, () => poll("in_progress"), () => ({ status: 200, ok: true, headers: headers(), json: async () => ({ status: "completed", data: [{ url: "https://blockrun.ai/media/t.mp3" }] }) })];
+  const r2 = await solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, { ...music, onProgress: () => { throw new Error("observer bug"); } });
+  assert.deepEqual(r2, r);
+  assert.equal(requests.length, requestsWithObserver);
+});

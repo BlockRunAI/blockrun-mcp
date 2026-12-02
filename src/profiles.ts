@@ -27,7 +27,10 @@ export type ToolName =
   | "rpc"
   | "defi"
   | "polymarket_read"
-  | "polymarket";
+  | "polymarket"
+  // blockrun_jobs: collects background video/music jobs. Registered only
+  // alongside blockrun_video or blockrun_music (mcp-handler.ts).
+  | "jobs";
 
 // `as const satisfies` keeps the literal tuple type (so the exhaustiveness
 // guard below can see the actual entries) AND rejects any entry that isn't a
@@ -35,7 +38,7 @@ export type ToolName =
 export const ALL_TOOLS = [
   "wallet", "chat", "models", "image", "music", "speech", "video", "realface",
   "search", "exa", "markets", "price", "dex", "modal", "phone", "rpc", "defi",
-  "polymarket_read", "polymarket",
+  "polymarket_read", "polymarket", "jobs",
 ] as const satisfies readonly ToolName[];
 
 // Compile-time guard: if a new ToolName is added to the union but not to
@@ -52,7 +55,7 @@ export const PROFILES: Record<string, ToolName[] | "all"> = {
   // Generative media: image/video/realface plus the other media-generation
   // tools (music, speech), with wallet (funding/balance — media calls cost
   // USDC) and models (discover what's available).
-  media: ["wallet", "models", "image", "video", "realface", "music", "speech"],
+  media: ["wallet", "models", "image", "video", "realface", "music", "speech", "jobs"],
   // Markets & on-chain data: prediction markets (data + Polymarket trading),
   // realtime prices, DEX/CEX data, DeFi metrics, and raw RPC, plus the wallet
   // for balance/funding.

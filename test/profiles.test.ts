@@ -4,18 +4,19 @@ import assert from "node:assert/strict";
 import { ALL_TOOLS, PROFILES, knownProfileNames, resolveProfileName, resolveTools } from "../src/profiles.js";
 
 const EXPECTED_COUNTS: Record<string, number> = {
-  full: 19,
-  media: 7,
+  full: 20,
+  media: 8,
   trading: 8,
   research: 5,
   chat: 3,
 };
 
-test("ALL_TOOLS has the full 19-tool set", () => {
-  // 20 until 2026-09-06: blockrun_surf went with the Surf delisting. The number
+test("ALL_TOOLS has the full 20-tool set", () => {
+  // 20 until 2026-09-06 (blockrun_surf went with the Surf delisting), 19 until
+  // blockrun_jobs collected background video/music jobs. The number
   // is pinned against the published brand artifact by brand-numbers.test.ts.
-  assert.equal(ALL_TOOLS.length, 19);
-  assert.equal(new Set(ALL_TOOLS).size, 19, "no duplicates");
+  assert.equal(ALL_TOOLS.length, 20);
+  assert.equal(new Set(ALL_TOOLS).size, 20, "no duplicates");
 });
 
 test("resolveProfileName precedence: --profile flag > env > default", () => {
@@ -48,16 +49,16 @@ test("every profile includes wallet (needed to pay)", () => {
   }
 });
 
-test("unknown profile name falls back to full (19 tools)", () => {
+test("unknown profile name falls back to full (20 tools)", () => {
   const { profile, tools } = resolveTools(["--profile", "nonsense"], {});
   assert.equal(profile, "full");
-  assert.equal(tools.size, 19);
+  assert.equal(tools.size, 20);
 });
 
 test("no args → full", () => {
   const { profile, tools } = resolveTools([], {});
   assert.equal(profile, "full");
-  assert.equal(tools.size, 19);
+  assert.equal(tools.size, 20);
 });
 
 test("Object.prototype key names fall back to full instead of crashing", () => {
@@ -66,7 +67,7 @@ test("Object.prototype key names fall back to full instead of crashing", () => {
   for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
     const { profile, tools } = resolveTools(["--profile", name], {});
     assert.equal(profile, "full", `${name} should fall back to full`);
-    assert.equal(tools.size, 19, `${name} should expose all 19 tools`);
+    assert.equal(tools.size, 20, `${name} should expose all 20 tools`);
   }
 });
 
