@@ -24,8 +24,8 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail, railChangedRefusal } from "../utils/rail.js";
-import { getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
+import { activeRail, type Rail } from "../utils/rail.js";
+import { apiBaseFor, getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
 import { apiAuthHeaders, isApiKeyMode } from "../utils/auth.js";
 import { apiKeyPost } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
@@ -210,6 +210,9 @@ Returns a hosted audio URL — download immediately if you need to keep the file
       let bookedUsd: number | null = null;
       // Hoisted with it: the receipt, so the charge-stands sentence can name it.
       let txHash: string | null | undefined;
+      // The call's rail, read once below; hoisted so the catch's top-up advice
+      // names the rail this call paid on, not whatever is active by then.
+      let callRail: Rail | undefined;
       const book = (paidUsd: number | null, reserve: number) => {
         recordActualSpend(budget, paidUsd, reserve, agent_id);
         bookedUsd = paidUsd ?? reserve;
@@ -225,9 +228,11 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // "Base only" refusal this tool carried was stale, not protective.
 
         // The input checks and the reserve, shared with blockrun_quote.
-        // The rail, read ONCE: the estimate, the dialog, the payment and the
-        // booking use this value (utils/rail.ts, railChangedRefusal).
-        const callRail = activeRail();
+        // The rail, read ONCE: the estimate, the dialog, the payment (gateway,
+        // network, key) and the booking use this value, and nothing after this
+        // line consults the live chain — a switch mid-call (even from another
+        // process, via ~/.blockrun/.chain) does not move this call.
+        callRail = activeRail();
         const pre = speechPreflight({ action, input, model }, callRail);
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
@@ -267,10 +272,6 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // reservation. No-ops when off, sub-threshold, or unsupported by the client.
         const confirm = await confirmSpend(server, { usd: cost, label: `speech · ${action === "sound_effect" ? "sound effect" : model}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
-        // A chain switch while the dialog waited: pay on the confirmed rail or
-        // not at all. Nothing is signed yet; the reservation is released below.
-        const railChange = railChangedRefusal(callRail);
-        if (railChange) return railChange;
 
         let data: { data?: Array<{ url: string; format?: string; characters?: number; duration_seconds?: number }>; model?: string };
         let billedUsd: number;
@@ -339,7 +340,8 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           book(r.paidUsd, cost);
         } else {
         // ---- Rail 3: Base wallet. The original EIP-3009 402 flow. ----
-        const endpoint = `${getApiBase()}${path}`;
+        // From the call's rail read, never the live chain (see callRail).
+        const endpoint = `${apiBaseFor(callRail)}${path}`;
         const privateKey = getOrCreateWalletKey();
         const account = privateKeyToAccount(privateKey);
 
@@ -494,7 +496,7 @@ Check ${where} before doing anything else; re-running blockrun_speech would char
         // right remedy (top up credit at the portal), so don't overwrite it.
         if (isPaymentRejectionError(errMsg) && !isApiKeyMode()) {
           return {
-            content: [{ type: "text", text: `Speech generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Speech generation needs USDC — your wallet is out of funds. ${(await launchTopUp(callRail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }

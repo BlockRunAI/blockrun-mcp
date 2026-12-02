@@ -13,7 +13,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail } from "../utils/rail.js";
+import { activeRail, type Rail } from "../utils/rail.js";
 import { getChain, getImageClient } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -464,6 +464,9 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
       // Hoisted for the outer catch: a timeout after the payment was sent has
       // to be booked, and the catch needs the reserve when no quote was seen.
       let estimatedCostForCatch = 0;
+      // The call's rail, read once in the try (see there); hoisted so the
+      // catch books on the rail the call paid on.
+      let callRail: Rail | undefined;
       // Armed only while a request carrying the payment is outstanding, on
       // every rail — settled by a response, per call. 0.50.0's boolean was
       // cleared in a `.finally` the catch never observed on the account rail,
@@ -496,7 +499,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // payment, and a concurrent chain switch in that window used to make
         // the call reserve and confirm one rail's price and sign another's
         // (Arc's media quote is 5% above Base's).
-        const callRail = activeRail();
+        callRail = activeRail();
         // The edit-mode refusals and the reserve, shared with blockrun_quote.
         const pre = imagePreflight({ action, model, image, mask, size }, callRail);
         if (!pre.ok) {
@@ -700,7 +703,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // $0.001. Booking the reserve verbatim tripped caps early on
             // every Base image (audit round 3); ledgerFallback is the same
             // reconstruction the path tools use.
-            const observedUsd = ledgerFallback(estimatedCost);
+            const observedUsd = ledgerFallback(estimatedCost, callRail);
             // The SDK signs and sends the payment inside this call, so the
             // whole call is the paid window. Its unpaid 402 probe is inside
             // it too — the SDK offers no seam between the two — so a probe
@@ -810,7 +813,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // Booked at what the Base success path books (ledgerFallback of the
           // reserve), as a precaution: over-counting is recoverable,
           // under-counting a real charge invites a second render.
-          const precautionUsd = ledgerFallback(estimatedCostForCatch);
+          const precautionUsd = ledgerFallback(estimatedCostForCatch, callRail);
           recordActualSpend(budget, null, precautionUsd, agent_id);
           return {
             content: [{ type: "text", text: `${text} $${precautionUsd.toFixed(4)} has been booked against your budget as a precaution.` }],
@@ -827,7 +830,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // PaymentError too, and the wallet was never asked: no top-up for it.
         if (err instanceof PaymentError && !isExplicitlyUncharged(errMsg)) {
           return {
-            content: [{ type: "text", text: `Image generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Image generation needs USDC — your wallet is out of funds. ${(await launchTopUp(callRail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }

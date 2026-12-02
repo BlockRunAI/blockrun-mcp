@@ -41,6 +41,7 @@ mock.module("../src/utils/http.js", {
 });
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    apiBaseFor: (r: string) => (r === "account" ? "https://api.blockrun.ai" : r === "solana" ? "https://sol.blockrun.ai/api" : r === "arc" ? "https://arc.blockrun.ai/api" : "https://blockrun.ai/api"),
     getApiBase: () => (rail === "account" ? "https://api.blockrun.ai" : rail === "solana" ? "https://sol.blockrun.ai/api" : "https://blockrun.ai/api"),
     resolveGatewayUrl: (u: string) => u,
     getChain: () => (rail === "solana" ? "solana" : "base"),

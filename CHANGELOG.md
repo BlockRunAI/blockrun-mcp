@@ -24,19 +24,22 @@ Found in a post-release review of 0.58.0.
   the error states that the charge stands and names the job. A
   payment-on-completion submit (video) still refuses plainly, because nothing
   has settled.
-- **A call now uses one rail from start to finish.** Image, video, music and
-  speech priced the call on the rail active at their preflight, then re-read
-  the live rail after the confirm dialog (and, for image, after loading the
-  source images). A concurrent `blockrun_wallet action:"chain"` in that window
-  made a call reserve and confirm the Base price, then sign Arc's quote, which
-  is 5% higher on media, and book the Base estimate. Each call now reads its
-  rail once:
-  - Image builds its client for that rail.
-  - Video, music and speech check the live rail right before signing. If it
-    moved, they refuse with nothing signed and release the reservation; the
-    pin added in 0.58.0 is taken from the same read.
-  - Search, whose Arc price differs, builds its client for the rail it was
-    priced on.
+- **A call now uses one rail from start to finish.** Image, video, music,
+  speech and realface priced the call on the rail active at their preflight,
+  then re-read the live rail. That happened after the confirm dialog, after
+  image loading and after the unpaid 402 probe. A switch in any of those
+  windows (`blockrun_wallet action:"chain"`, or another process rewriting the
+  shared `~/.blockrun/.chain`) made a call reserve and confirm the Base price,
+  sign Arc's quote (5% higher on media), and book the Base estimate.
+  - Each call now reads its rail once, and everything after that comes from
+    the value: the gateway base for the quote, the submit and every poll
+    (`apiBaseFor`), the payment network, the signing client
+    (`getImageClient`/`buildClient` take the pinned chain) and the ledger
+    fallback.
+  - Nothing after the read consults the live chain, so a later switch does not
+    affect the call: it completes on the rail it was priced and confirmed on.
+  - Search, whose Arc price differs, pays and books on the rail it was priced
+    on too.
 
 ## 0.58.0
 

@@ -76,6 +76,7 @@ const account = () => Boolean(process.env.BLOCKRUN_API_KEY);
 const liveBase = () => (account() ? "https://api.blockrun.ai" : chain === "solana" ? "https://sol.blockrun.ai/api" : "https://blockrun.ai/api");
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    apiBaseFor: (r: string) => (r === "account" ? "https://api.blockrun.ai" : r === "solana" ? "https://sol.blockrun.ai/api" : r === "arc" ? "https://arc.blockrun.ai/api" : "https://blockrun.ai/api"),
     // Live, like the real one: the chain and the auth mode decide the gateway.
     getApiBase: () => liveBase(),
     resolveGatewayUrl: (u: string, base: string = liveBase()) =>

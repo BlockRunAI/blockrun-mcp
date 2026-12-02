@@ -41,6 +41,7 @@ mock.module("../src/utils/http.js", {
 });
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    apiBaseFor: (r: string) => (r === "account" ? "https://api.blockrun.ai" : r === "solana" ? "https://sol.blockrun.ai/api" : r === "arc" ? "https://arc.blockrun.ai/api" : "https://blockrun.ai/api"),
     getApiBase: () => "https://api.blockrun.ai",
     resolveGatewayUrl: (u: string) => (u.startsWith("http") ? u : `https://api.blockrun.ai${u.startsWith("/api/") ? u.slice(4) : u}`),
     getChain: () => "solana", // the account rail must win over the chain

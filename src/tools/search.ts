@@ -165,7 +165,7 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
           const endpoint = cleanPath ? `/v1/search/${cleanPath}` : "/v1/search";
           sentUsd = estimatedCost;
           const { data: result, paidUsd } = await rawPost(client, endpoint, body ?? {});
-          recordActualSpend(budget, paidUsd, ledgerFallback(estimatedCost), agent_id);
+          recordActualSpend(budget, paidUsd, ledgerFallback(estimatedCost, callRail), agent_id);
           return {
             content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
             structuredContent: asStructuredContent(result),

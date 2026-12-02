@@ -13,8 +13,8 @@ import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js"
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
 import { mediaMarkup } from "../utils/media-markup.js";
-import { activeRail, railChangedRefusal } from "../utils/rail.js";
-import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl, type PaymentChain } from "../utils/wallet.js";
+import { activeRail } from "../utils/rail.js";
+import { apiBaseFor, getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl, type PaymentChain } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
@@ -805,13 +805,13 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // (blockrun_wallet action:"chain") must not send its payment-signed
         // polls to the other chain's gateway, nor reword its outcome for a
         // rail it never paid on. Nothing about what is signed changes.
-        // The rail may have been switched (blockrun_wallet action:"chain")
-        // while this call waited in the dialog. Pay on the rail it was priced
-        // and confirmed on, or not at all: nothing is signed yet, and the
-        // finally releases the reservation.
-        const railChange = railChangedRefusal(callRail);
-        if (railChange) return railChange;
-        const pinned = { rail: callRail as JobRail, apiBase: getApiBase() };
+        // Pinned FULLY from the call's single rail read (callRail, above):
+        // the gateway base for the quote, the submit and every poll comes
+        // from apiBaseFor(callRail), never from the live chain, which another
+        // process can change through the shared ~/.blockrun/.chain at any
+        // moment. A later switch therefore does not touch this call: it
+        // completes on the rail it was priced and confirmed on.
+        const pinned = { rail: callRail as JobRail, apiBase: apiBaseFor(callRail) };
         pin = pinned;
         // A client that cancelled during validation or the dialog gets no paid
         // phase at all: nothing registered, signed or sent (finally releases).

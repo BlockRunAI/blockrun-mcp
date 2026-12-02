@@ -15,28 +15,14 @@ export function activeRail(): Rail {
   return isApiKeyMode() ? "account" : getChain();
 }
 
-/**
- * A paid call reads its rail ONCE (activeRail) and prices, confirms, signs and
- * books against that one value. The confirm dialog, an image download and the
- * unpaid 402 probe all await between the read and the payment, and a
- * concurrent blockrun_wallet action:"chain" in that window used to make the
- * call reserve and confirm one rail's price, then sign the other rail's quote
- * (Arc's media quote is 5% above Base's) and book the first one's estimate.
- *
- * Call this right before anything is signed: null when the live rail is still
- * `callRail`, else the refusal to return — nothing has been signed, and the
- * caller's finally releases the reservation. Re-running the call prices it
- * on the rail that is now active.
+/*
+ * A paid media call (image, video, music, speech) reads its rail ONCE, with
+ * activeRail(), and derives everything after that from the value: the
+ * estimate, the confirm text, the gateway base (wallet.ts apiBaseFor), the
+ * payment network (payment-terms.ts railNetwork), the signing key and the
+ * booking. Nothing after the read consults the live chain, so a switch — from
+ * blockrun_wallet action:"chain", or from another process rewriting the shared
+ * ~/.blockrun/.chain — cannot make a call reserve one rail's price and sign
+ * another's (Arc's media quote is 5% above Base's). The call simply completes
+ * on the rail it was priced and confirmed on.
  */
-export function railChangedRefusal(callRail: Rail): { content: Array<{ type: "text"; text: string }>; isError: true } | null {
-  const live = activeRail();
-  if (live === callRail) return null;
-  return {
-    content: [{
-      type: "text",
-      text: `The active payment rail changed from ${callRail} to ${live} while this call was waiting, and its price was reserved and shown for ${callRail}. ` +
-        `Nothing was signed and no charge was made — run it again to be priced and paid on ${live}.`,
-    }],
-    isError: true,
-  };
-}

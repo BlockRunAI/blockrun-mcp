@@ -12,7 +12,8 @@ import { parseCostHeader } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
-import { getApiBase, getChain, getOrCreateWalletKey, resolveSolanaKey } from "../utils/wallet.js";
+import { activeRail, type Rail } from "../utils/rail.js";
+import { apiBaseFor, getApiBase, getChain, getOrCreateWalletKey, resolveSolanaKey } from "../utils/wallet.js";
 import { PORTAL_CREDITS_URL, apiAuthHeaders, isApiKeyMode, requireWalletMode } from "../utils/auth.js";
 import { generateUrlQrPng, openQrInViewer } from "../utils/qr.js";
 import { launchTopUp } from "../utils/onramp.js";
@@ -79,13 +80,19 @@ async function payAndPostJson(
    * azure/sora-2 on 2026-09-08) was paid without a word.
    */
   onQuote?: (quotedUsd: number | null, quotedFor?: string) => void,
+  /**
+   * The rail the caller read ONCE before reserving (utils/rail.ts). The
+   * gateway, the network and the signer all follow it, never the live chain,
+   * so a switch mid-call cannot move the payment off the confirmed rail.
+   */
+  rail: Rail = activeRail(),
 ): Promise<{ status: number; data: Record<string, any>; settledUsd: number | null }> {
   // ---- Rail 1: account API key. ----
-  if (isApiKeyMode()) {
+  if (rail === "account") {
     // No 402 on this rail: one POST, billed by the account. There is no quote
     // to sanity-check, which is why onQuote is not called here. The Bearer is
     // the payment, so the POST is armed like a signed one.
-    const resp = await sendPaid(paid, () => fetchWithTimeout(`${getApiBase()}${path}`, {
+    const resp = await sendPaid(paid, () => fetchWithTimeout(`${apiBaseFor(rail)}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...apiAuthHeaders() },
       body: reqBody,
@@ -101,7 +108,7 @@ async function payAndPostJson(
 
   // ---- Rail 2: Solana wallet. sol.blockrun.ai serves both enroll routes
   // (probed 2026-09-05: 400 on a missing `name`, i.e. the route is live). ----
-  if (getChain() === "solana") {
+  if (rail === "solana") {
     const { solanaPaidPost } = await import("../utils/solana-402.js");
     try {
       // The quote, captured for the tracker: armed at the helper's
@@ -139,7 +146,7 @@ async function payAndPostJson(
   }
 
   // ---- Rail 3: Base wallet. Probe for the 402 challenge, sign, resubmit. ----
-  const url = `${getApiBase()}${path}`;
+  const url = `${apiBaseFor(rail)}${path}`;
   const privateKey = getOrCreateWalletKey();
   const account = privateKeyToAccount(privateKey);
 
@@ -158,11 +165,11 @@ async function payAndPostJson(
   if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
   const paymentRequired = parsePaymentRequired(prHeader);
-  const rail = getChain() === "arc" ? "arc" : "base";
-  const details = extractPaymentDetails(paymentRequired, railNetwork(rail));
+  const evmRail = rail === "arc" ? "arc" : "base";
+  const details = extractPaymentDetails(paymentRequired, railNetwork(evmRail));
   // Network = the active rail, lifetime within the 1h ceiling — refused
   // unsigned otherwise (utils/payment-terms.ts).
-  const terms = evmPaymentTerms(paymentRequired, details, rail, 120);
+  const terms = evmPaymentTerms(paymentRequired, details, evmRail, 120);
 
   // Read strictly, and refused unsigned when unreadable: a null used to skip
   // the caller's check while the signer read the amount on its own terms.
@@ -441,6 +448,8 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
             return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
           }
 
+          // The rail, read ONCE: the payment below is made on it (payAndPostJson).
+          const callRail = activeRail();
           gate = reserveBudget(budget, agent_id, pre.usd);
           if (!gate.allowed) {
             return { content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }], isError: true };
@@ -470,6 +479,7 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
               gate = reserveBudget(budget, agent_id, quotedUsd);
               if (!gate.allowed) throw new Error(`${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget. No charge was made.`);
             },
+            callRail,
           );
 
           if (status === 402) {
@@ -526,6 +536,8 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
             return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
           }
 
+          // The rail, read ONCE: the payment below is made on it (payAndPostJson).
+          const callRail = activeRail();
           gate = reserveBudget(budget, agent_id, pre.usd);
           if (!gate.allowed) {
             return { content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }], isError: true };
@@ -558,6 +570,7 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
               gate = reserveBudget(budget, agent_id, quotedUsd);
               if (!gate.allowed) throw new Error(`${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget. No charge was made.`);
             },
+            callRail,
           );
 
           if (status === 402) {

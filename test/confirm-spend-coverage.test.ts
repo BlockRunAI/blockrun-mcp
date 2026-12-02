@@ -141,6 +141,7 @@ const trap = new Proxy({}, { get: () => boom });
 
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    apiBaseFor: (r: string) => (r === "account" ? "https://api.blockrun.ai" : r === "solana" ? "https://sol.blockrun.ai/api" : r === "arc" ? "https://arc.blockrun.ai/api" : "https://blockrun.ai/api"), 
     getApiBase: () => "https://blockrun.ai/api",
     resolveGatewayUrl: (u: string) => (u.startsWith("http") ? u : `https://blockrun.ai/api${u.startsWith("/api/") ? u.slice(4) : u}`),
 

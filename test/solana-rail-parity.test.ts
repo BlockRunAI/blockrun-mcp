@@ -35,6 +35,7 @@ const abortError = () => { const e = new Error("This operation was aborted"); e.
 
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    apiBaseFor: (r: string) => (r === "account" ? "https://api.blockrun.ai" : r === "solana" ? "https://sol.blockrun.ai/api" : r === "arc" ? "https://arc.blockrun.ai/api" : "https://blockrun.ai/api"),
     getApiBase: () => "https://sol.blockrun.ai/api",
     resolveGatewayUrl: (u: string) => u,
     getChain: () => "solana",
