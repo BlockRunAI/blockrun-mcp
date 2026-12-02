@@ -486,7 +486,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
       };
       const chargeStands = (why: string) => {
         const booked = bookedUsd as number | null;
-        const where = isApiKeyMode() ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
+        const where = (callRail ? callRail === "account" : isApiKeyMode()) ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
         return {
           content: [{ type: "text" as const, text: `Image generation settled and the charge stands — $${(booked ?? 0).toFixed(4)} is booked against your budget — but the result could not be used: ${why}\nCheck ${where} before doing anything else; re-running blockrun_image would charge a second render.` }],
           isError: true as const,
@@ -748,7 +748,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // settled amount "estimated" is as misleading as the reverse, and it
           // invites someone to discount a figure that reconciles exactly.
           const costLine = costIsEstimate
-            ? `Cost: ~$${billedUsd.toFixed(4)} (estimated${isApiKeyMode() ? " — billed to your BlockRun account at exact usage; see https://user.blockrun.ai/dashboard/activity" : ""})`
+            ? `Cost: ~$${billedUsd.toFixed(4)} (estimated${callRail === "account" ? " — billed to your BlockRun account at exact usage; see https://user.blockrun.ai/dashboard/activity" : ""})`
             : `Cost: $${billedUsd.toFixed(4)}`;
           const textBlock = {
             type: "text" as const,
@@ -786,7 +786,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
           // async helper (0.52.2): the account rail, and a Solana route that
           // settled at submit. A USDC transfer already on-chain is not "billed
           // to the account", and the account dashboard has no record of it.
-          const account = isApiKeyMode();
+          const account = (callRail ? callRail === "account" : isApiKeyMode());
           const what = err.billing === "billed"
             ? account
               ? `Image generation did not return an image, but the gateway accepted the render${err.jobId ? ` (job ${err.jobId})` : ""} and the account is charged when it completes.`
@@ -823,7 +823,7 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
         // A paid request that never answered on the wallet rails (or an SDK
         // call that dropped mid-payment on Base): the gateway settles on its
         // own clock, so this is booked and said out loud.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCostForCatch, what: "Image generation" });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCostForCatch, what: "Image generation", ...(callRail ? { account: callRail === "account" } : {}) });
         if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
         // A refusal the SDK made BEFORE signing (4.6's authorization-lifetime
         // cap: "Refusing to sign: … Nothing was signed or sent.") is a

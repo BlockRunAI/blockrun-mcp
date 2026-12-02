@@ -16,7 +16,7 @@
 
 import { fetchWithTimeout } from "./http.js";
 import { openUrl } from "./qr.js";
-import { getChain, getOrCreateWalletKey, getWalletInfo } from "./wallet.js";
+import { existingWalletAddress, getChain, getOrCreateWalletKey, getWalletInfo } from "./wallet.js";
 import { isApiKeyMode, PORTAL_CREDITS_URL } from "./auth.js";
 import { privateKeyToAccount } from "viem/accounts";
 import { BASE_NETWORK, evmPaymentTerms } from "./payment-terms.js";
@@ -145,9 +145,29 @@ export async function launchTopUp(rail?: "base" | "arc" | "solana" | "account"):
   }
 
   const chain = rail && rail !== "account" ? rail : getChain();
-  const { address } = await getWalletInfo();
+  // The address belongs to the SAME rail as the funding steps. With a pinned
+  // rail (a paid call's error path) it is resolved for that rail explicitly —
+  // the EVM wallet for Base/Arc, the Solana wallet for Solana — and never
+  // minted: getWalletInfo() follows the LIVE chain, so after a Base-paid call
+  // was refused and the chain had switched to Solana it fetched (or created)
+  // the Solana wallet and handed its address to a Base onramp. Without a rail
+  // (blockrun_wallet action:"deposit") the live wallet is the one meant.
+  let address: string | null;
+  if (rail) {
+    try {
+      address = await existingWalletAddress(chain);
+    } catch (err) {
+      return {
+        opened: false,
+        note: `Could not read your ${chain} wallet (${err instanceof Error ? err.message : String(err)}). ` +
+          `It most likely still exists — unlock the keychain and run blockrun_wallet action:"setup" for its address; do not create a new one.`,
+      };
+    }
+  } else {
+    address = (await getWalletInfo()).address;
+  }
   if (address === null) {
-    return { opened: false, note: `No wallet on this machine. Run blockrun_wallet action:"setup" to provision one.` };
+    return { opened: false, note: `No ${rail ? `${chain} ` : ""}wallet on this machine. Run blockrun_wallet action:"setup" to provision one.` };
   }
 
   if (chain === "arc") {

@@ -74,6 +74,14 @@ mock.module("../src/utils/confirm-spend.js", {
   },
 });
 
+// The out-of-funds advice: which rail it was asked to fund.
+const topUpRails: unknown[] = [];
+mock.module("../src/utils/onramp.js", {
+  namedExports: {
+    launchTopUp: async (r?: string) => { topUpRails.push(r); return { opened: false, note: `TOPUP_FOR(${r})` }; },
+  },
+});
+
 const evmNetworks: unknown[] = [];
 let solanaSignatures = 0;
 class FakePaymentError extends Error { constructor(m: string) { super(m); this.name = "PaymentError"; } }
@@ -149,7 +157,7 @@ const text = (res: any) => res.content.map((c: any) => c.text).join("\n");
 beforeEach(() => {
   chain = "base"; switchInDialog = null; switchOnFetch = null;
   urls = []; script = []; confirmed.length = 0; evmNetworks.length = 0; solanaSignatures = 0; imageClientChains.length = 0;
-  liveReadsAfterDialog = 0; dialogAnswered = false;
+  liveReadsAfterDialog = 0; dialogAnswered = false; topUpRails.length = 0;
 });
 
 const TOOLS: Array<[string, Register, Record<string, unknown>]> = [
@@ -226,3 +234,21 @@ test("image on the Solana helper path: a switch to Base during the probe stays o
   assertPaidOn("solana", "image", text(res));
   assert.deepEqual(imageClientChains, [], "the Base SDK client is never built for a Solana call");
 });
+
+// After the payment is REFUSED (a 402 on the request carrying it), the error
+// path tells the user how to fund — for the rail the call paid on. The chain
+// is switched to Solana before the refusal arrives: the advice, its wording
+// and the give-up booking must still be the Base call's.
+const paymentRefused402 = () => ({ status: 402, ok: false, headers: headers(), json: async () => ({ error: "insufficient funds" }) });
+for (const [name, register, args] of TOOLS) {
+  test(`${name}: a Base payment refused after a switch to Solana gets Base funding advice`, async () => {
+    switchOnFetch = { n: 1, to: "solana" };
+    script = [resp402, paymentRefused402];
+    const res = await harness(register).call(args);
+    const out = text(res);
+    assert.equal(res.isError, true, out);
+    assert.deepEqual(topUpRails, ["base"], `${name}: top-up advice for the rail it paid on — ${out}`);
+    assert.match(out, /TOPUP_FOR\(base\)/);
+    assert.doesNotMatch(out, /BlockRun account/, `${name}: wallet wording, not account wording`);
+  });
+}

@@ -485,7 +485,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // (Widened: TS narrows a closure-assigned `let` to never here.)
         const booked = bookedUsd as number | null;
         if (booked !== null) {
-          const where = isApiKeyMode() ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
+          const where = (callRail ? callRail === "account" : isApiKeyMode()) ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
           return {
             content: [{ type: "text", text: `Speech generation settled and the charge stands — $${booked.toFixed(4)} was charged${txHash ? ` (tx ${txHash})` : ""} and is booked against your budget — but the result could not be used: ${errMsg}
 Check ${where} before doing anything else; re-running blockrun_speech would charge again.` }],
@@ -494,7 +494,7 @@ Check ${where} before doing anything else; re-running blockrun_speech would char
         }
         // Account mode has no wallet to fund — apiKeyPost already returns the
         // right remedy (top up credit at the portal), so don't overwrite it.
-        if (isPaymentRejectionError(errMsg) && !isApiKeyMode()) {
+        if (isPaymentRejectionError(errMsg) && !(callRail ? callRail === "account" : isApiKeyMode())) {
           return {
             content: [{ type: "text", text: `Speech generation needs USDC — your wallet is out of funds. ${(await launchTopUp(callRail)).note}\nError: ${errMsg}` }],
             isError: true,
@@ -504,7 +504,7 @@ Check ${where} before doing anything else; re-running blockrun_speech would char
         // on its own clock, so this is booked (the quote where one was seen,
         // else the reserve) and said out loud — the finally below releases the
         // reservation, and a bare "failed" invites a retry that pays twice.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: reservedCost, what: "Speech generation" });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: reservedCost, what: "Speech generation", ...(callRail ? { account: callRail === "account" } : {}) });
         if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
         return {
           content: [{ type: "text", text: formatError(`Speech generation failed: ${errMsg}`) }],

@@ -40,6 +40,13 @@ Found in a post-release review of 0.58.0.
     affect the call: it completes on the rail it was priced and confirmed on.
   - Search, whose Arc price differs, pays and books on the rail it was priced
     on too.
+  - The out-of-funds advice follows the call's rail too. `launchTopUp(rail)`
+    resolves the address for that rail (the EVM wallet for Base/Arc, the
+    Solana wallet for Solana) and never creates one. It used to take the
+    live wallet: after a Base payment was refused and the chain had switched
+    to Solana, it opened a Base onramp for the Solana address.
+  - realface, image and speech also word their error paths, and book their
+    give-ups, for the rail the call paid on.
 
 ## 0.58.0
 

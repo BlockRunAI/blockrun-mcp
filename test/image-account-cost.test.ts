@@ -82,6 +82,7 @@ process.env.BLOCKRUN_API_KEY = "brk_live_testkeyfortestsonly0000";
 
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    existingWalletAddress: async (c?: string) => (c === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E"),
     getApiBase: () => "https://api.blockrun.ai",
     // The real resolver's shape: the gateway hands back a root-relative
     // /api/v1/... path and the account API serves /v1/... at its root.

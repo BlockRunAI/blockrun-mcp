@@ -243,6 +243,11 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
       let gate: ReturnType<typeof reserveBudget> | undefined;
+      // The rail a paid action (portrait, enroll) read ONCE before reserving;
+      // hoisted so the catch words the outcome, books the give-up and points
+      // the top-up at the rail the call paid on — not at whatever is active
+      // by the time it failed. Unset for the free actions, which read live.
+      let callRail: Rail | undefined;
       // THIS call's outstanding-payment state, read by the catch below. Per
       // call on purpose — see payAndPostJson.
       const paid = trackPaidRequest();
@@ -449,7 +454,7 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
           }
 
           // The rail, read ONCE: the payment below is made on it (payAndPostJson).
-          const callRail = activeRail();
+          callRail = activeRail();
           gate = reserveBudget(budget, agent_id, pre.usd);
           if (!gate.allowed) {
             return { content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }], isError: true };
@@ -537,7 +542,7 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
           }
 
           // The rail, read ONCE: the payment below is made on it (payAndPostJson).
-          const callRail = activeRail();
+          callRail = activeRail();
           gate = reserveBudget(budget, agent_id, pre.usd);
           if (!gate.allowed) {
             return { content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }], isError: true };
@@ -625,7 +630,7 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
         //    used. First, before any word-based branch can misread it.
         const booked = bookedUsd as number | null;
         if (booked !== null) {
-          const where = isApiKeyMode() ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
+          const where = (callRail ? callRail === "account" : isApiKeyMode()) ? "https://user.blockrun.ai/dashboard/activity" : `blockrun_wallet action:"report"`;
           return {
             content: [{ type: "text", text: `RealFace ${action} settled and the charge stands — $${booked.toFixed(4)} is booked against your budget — but the response could not be used: ${errMsg}\nRun blockrun_realface action:"list" to find the asset before enrolling again; check ${where} first.` }],
             isError: true,
@@ -633,9 +638,9 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
         }
         if (isPaymentRejectionError(errMsg)) {
           return {
-            content: [{ type: "text", text: isApiKeyMode()
+            content: [{ type: "text", text: (callRail ? callRail === "account" : isApiKeyMode())
               ? `RealFace enrollment was refused for lack of credit on your BlockRun account — top it up at ${PORTAL_CREDITS_URL}.\nError: ${errMsg}`
-              : `RealFace enrollment needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+              : `RealFace enrollment needs USDC — your wallet is out of funds. ${(await launchTopUp(callRail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }
@@ -646,7 +651,7 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
         // over-counting a request that settled nothing is recoverable,
         // under-counting a real charge is not. `paid` is this call's own
         // tracker, so another call's outstanding payment cannot land here.
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: ENROLLMENT_PRICE_USD, what: `RealFace ${action}` });
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: ENROLLMENT_PRICE_USD, what: `RealFace ${action}`, ...(callRail ? { account: callRail === "account" } : {}) });
         if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
         return { content: [{ type: "text", text: formatError(`RealFace ${action} failed: ${errMsg}`) }], isError: true };
       } finally {

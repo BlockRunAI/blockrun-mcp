@@ -61,6 +61,7 @@ const fakeImageClient = {
 };
 mock.module("../src/utils/wallet.js", {
   namedExports: {
+    existingWalletAddress: async (c?: string) => (c === "solana" ? "So1anaPubkey1111111111111111111111111111111" : "0x34913A202138c83D0ed5FcA84E15da456d24402E"),
     getApiBase: () => "https://blockrun.ai/api",
     resolveGatewayUrl: (u: string) => u,
     getChain: () => "base",
