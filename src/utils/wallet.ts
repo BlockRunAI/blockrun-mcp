@@ -794,25 +794,31 @@ function findEvmWallet(): EvmWalletInfo | null {
 
 /**
  * The wallet address `chain` pays from (default: the active chain) if that
- * wallet already exists, else null — never creating one. For read-only
- * callers (blockrun_quote's balance line): the address getters above mint on
- * a miss, which is right for a call about to pay and wrong for a question
- * about what a call would cost. Null in API-key mode (no wallet) and when a
- * keychain read failed (said elsewhere).
+ * wallet already exists, null if no store holds one — never creating one. For
+ * read-only callers (blockrun_quote's balance line): the address getters above
+ * mint on a miss, which is right for a call about to pay and wrong for a
+ * question about what a call would cost. Null in API-key mode (no wallet).
+ *
+ * THROWS when a store could not be READ (a locked or ACL-denied keychain, an
+ * unreadable key file). That is not "no wallet": the funded one is very likely
+ * still there, and a caller that turned it into null would tell the user to
+ * create a new one — the same distinction ensureEvmWallet and
+ * ensureSolanaWallet refuse to mint on.
  */
 export async function existingWalletAddress(chain: PaymentChain = getChain()): Promise<string | null> {
   if (isApiKeyMode()) return null;
-  try {
-    if (chain === "solana") {
-      if (_solanaWalletInfo) return _solanaWalletInfo.address;
-      const key = resolveSolanaKey();
-      return key ? await solanaPublicKey(key) : null;
+  if (chain === "solana") {
+    if (_solanaWalletInfo) return _solanaWalletInfo.address;
+    const { key, keychainError } = resolveSolanaKeyDetailed();
+    if (key) return solanaPublicKey(key);
+    if (keychainError !== undefined) {
+      throw new Error(`could not read the Solana wallet key from the OS keychain (${keychainError})`);
     }
-    // Arc pays from the Base key: one EVM address, two chains.
-    return findEvmWallet()?.address ?? null;
-  } catch {
     return null;
   }
+  // Arc pays from the Base key: one EVM address, two chains. findEvmWallet
+  // throws on a keychain read that failed, rather than reporting "absent".
+  return findEvmWallet()?.address ?? null;
 }
 
 /** Drop the cached EVM wallet. Test seam, mirroring resetSolanaKeyCache(). */

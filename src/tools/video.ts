@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { amountToUsd, assertQuoteNearEstimate, quoteCeilingAtomic, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, hasLabelledServerStatus } from "../utils/errors.js";
@@ -11,6 +11,7 @@ import { fetchWithTimeout, isTimeoutError } from "../utils/http.js";
 import { JobFailedError, pollTimeoutFor } from "../utils/poll.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl, type PaymentChain } from "../utils/wallet.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
@@ -445,6 +446,186 @@ function isPaymentRefusal(err: unknown): boolean {
   return err instanceof Error && err.name === "PaymentError";
 }
 
+/**
+ * Everything blockrun_video does before its budget gate that needs no I/O
+ * (see utils/preflight.ts): the retired-model answer, the rail-only reference
+ * media, the RealFace / first-and-last-frame / reference combinations, the
+ * per-model output controls, resolution sets and duration windows, and then
+ * the reserve. The handler calls it first; blockrun_quote calls the same
+ * function. The one pre-gate check left in the handler is the resolved-host
+ * SSRF check on caller URLs, which needs DNS.
+ */
+export function videoPreflight(args: {
+  model?: string;
+  image_url?: string;
+  real_face_asset_id?: string;
+  duration_seconds?: number;
+  resolution?: string;
+  last_frame_url?: string;
+  reference_image_urls?: string[];
+  reference_videos?: Array<{ url: string }>;
+  reference_audios?: Array<{ url: string }>;
+  bitrate_mode?: string;
+  output_format?: string;
+  camera_fixed?: boolean;
+  safety_identifier?: string;
+  seed?: number;
+  watermark?: boolean;
+  return_last_frame?: boolean;
+}): Preflight<{ model: string; billedSeconds: number; hasResolutionTable: boolean }> {
+  const {
+    model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url,
+    reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format,
+    camera_fixed, safety_identifier, seed, watermark, return_last_frame,
+  } = args;
+  const refuse = (reason: string) => ({ ok: false as const, reason });
+  const selectedModel = model || "xai/grok-imagine-video";
+
+  // A retired id is answered first: no budget reserved, no quote asked.
+  // The schema enum no longer offers it, but a direct or stale-schema
+  // invocation must still get a named replacement, not a guessed price.
+  if (Object.hasOwn(RETIRED_VIDEO_MODELS, selectedModel)) return refuse(RETIRED_VIDEO_MODELS[selectedModel]);
+  const refs = Boolean(reference_image_urls?.length || reference_videos?.length || reference_audios?.length);
+
+  // Answered BEFORE every other guard, because the rail fact dominates
+  // them. Reference media is an api.blockrun.ai capability: BOTH wallet
+  // gateways answer any reference_* field with a 400 before quoting
+  // (blockrun#728, blockrun-sol#374; live-probed 2026-09-26 on
+  // blockrun.ai and sol.blockrun.ai). Ranked below the frame-seed guards
+  // it cost three round trips to learn the one thing that mattered — a
+  // 2.5 reference request with last_frame_url was told to add image_url,
+  // then that frame seeds and references do not mix, and only then that
+  // the rail cannot serve it at all.
+  if (refs && !isApiKeyMode()) {
+    return refuse(`Reference media (reference_image_urls / reference_videos / reference_audios) is served only by the BlockRun account rail (api.blockrun.ai). The Base and Solana gateways refuse it with a 400 before quoting. Set BLOCKRUN_API_KEY to use the account rail, or drop the reference fields — image_url / last_frame_url frame seeding works on the wallet rails. No payment was taken.`);
+  }
+
+  // Second for the same reason: with references present, every
+  // frame-seed guard below answers the wrong question. A reference
+  // request carrying last_frame_url and no image_url was told to add
+  // image_url, and only on the resubmit that frame seeds and references
+  // do not mix at all.
+  if (refs && (image_url || last_frame_url || real_face_asset_id)) {
+    return refuse(`Reference inputs cannot be combined with frame seeds — reference mode and first-frame seeding are mutually exclusive. Drop ${[image_url && "image_url", last_frame_url && "last_frame_url", real_face_asset_id && "real_face_asset_id"].filter(Boolean).join(" / ")}, and pass character or style images as reference_image_urls instead.`);
+  }
+
+  // RealFace guardrails — fail fast client-side instead of round-tripping a 400.
+  if (real_face_asset_id) {
+    if (!REALFACE_MODELS.has(selectedModel)) {
+      return refuse(`Model ${selectedModel} does not support RealFace assets. Use ${[...REALFACE_MODELS].join(", ")}.`);
+    }
+    if (image_url) {
+      return refuse("Pass exactly one of real_face_asset_id or image_url — both seed the first frame.");
+    }
+  }
+
+  // first-and-last-frame interpolation needs a first frame (image_url) and
+  // can't be combined with a RealFace seed.
+  if (last_frame_url) {
+    if (!FIRST_LAST_FRAME_MODELS.has(selectedModel)) {
+      // Model list read off the SET, not retyped: 2.5 joined it in
+      // 0.53.0 and the hand-maintained sentence did not follow.
+      return refuse(`Model ${selectedModel} does not support first-and-last-frame interpolation (last_frame_url). Use ${[...FIRST_LAST_FRAME_MODELS].join(", ")}.`);
+    }
+    // sol.blockrun.ai is a separate deploy and has not taken 2.5 into
+    // its first-and-last-frame list: it answers 400 "does not support
+    // first-and-last-frame video" before quoting, where Base quotes the
+    // same body (both probed unsigned 2026-09-29; 2.0 / 2.0-fast /
+    // 2.0-mini / 1.5-pro quote on both). Refused here by name instead
+    // of surfacing as "the endpoint did not return a quote".
+    if (selectedModel === SEEDANCE_25 && !isApiKeyMode() && getChain() === "solana") {
+      return refuse(`${SEEDANCE_25} first-and-last-frame (last_frame_url) is not served by the Solana gateway yet — it refuses the request before quoting. Use it on Base (blockrun_wallet action:"chain" chain:"base") or the account rail (BLOCKRUN_API_KEY), or pick ${[...FIRST_LAST_FRAME_MODELS].filter((m) => m !== SEEDANCE_25).join(", ")}, which support it on Solana. No payment was taken.`);
+    }
+    if (!image_url) {
+      return refuse("last_frame_url (first-and-last-frame interpolation) requires image_url as the first frame.");
+    }
+    if (real_face_asset_id) {
+      return refuse("last_frame_url cannot be combined with real_face_asset_id.");
+    }
+  }
+
+  // Reference media and the new output controls, checked BEFORE the
+  // handler's SSRF loop: those are up to 36 sequential DNS resolutions, and
+  // a combination this tool will refuse anyway must not pay for them. Same
+  // shape as the RealFace / last_frame_url guards above — a returned
+  // refusal, never a throw: a throw lands in the handler catch's money
+  // classifier and comes back as "Video generation failed", which reads
+  // like a render died when in fact nothing left the machine.
+  const media = Boolean(reference_videos?.length || reference_audios?.length);
+  const isSeedance = selectedModel.startsWith("bytedance/seedance-");
+  // hasOwn, not `!== undefined`: a prototype key ("constructor") would
+  // otherwise read as a function here, clear the support check below and
+  // make `length > <function>` a NaN-false that bypasses the count cap.
+  // Unreachable behind the zod enum today; the estimator's tables are
+  // guarded the same way for the same reason.
+  const referenceImageLimit = Object.hasOwn(REFERENCE_IMAGE_LIMIT, selectedModel) ? REFERENCE_IMAGE_LIMIT[selectedModel] : undefined;
+
+  if (reference_image_urls?.length) {
+    // Two remedies, two messages: "wrong model" and "too many for this
+    // model" are not the same fix, and one shared string left the caller
+    // unable to tell whether to drop an image or switch model.
+    if (referenceImageLimit === undefined) {
+      return refuse(`Model ${selectedModel} does not accept reference images (reference_image_urls). Supported: ${Object.keys(REFERENCE_IMAGE_LIMIT).join(", ")}.`);
+    }
+    if (reference_image_urls.length > referenceImageLimit) {
+      return refuse(`${selectedModel} accepts at most ${referenceImageLimit} reference images — got ${reference_image_urls.length}.`);
+    }
+  }
+  if (media && !REFERENCE_MEDIA_MODELS.has(selectedModel)) {
+    return refuse(`Model ${selectedModel} does not accept reference video or audio clips. Supported: ${[...REFERENCE_MEDIA_MODELS].join(", ")}.`);
+  }
+  if (reference_audios?.length && !reference_image_urls?.length && !reference_videos?.length) {
+    return refuse("Reference audio requires a reference image or video — combine reference_audios with reference_image_urls or reference_videos.");
+  }
+  if (bitrate_mode !== undefined && !BITRATE_MODE_MODELS.has(selectedModel)) {
+    return refuse(`bitrate_mode requires a Seedance 2.x model — got ${selectedModel}. Supported: ${[...BITRATE_MODE_MODELS].join(", ")}.`);
+  }
+  if (output_format !== undefined && selectedModel !== SEEDANCE_25) {
+    return refuse(`output_format requires ${SEEDANCE_25} — got ${selectedModel}. Every other model returns MP4.`);
+  }
+  for (const [field, value] of [["seed", seed], ["camera_fixed", camera_fixed]] as const) {
+    if (value !== undefined && selectedModel !== SEEDANCE_15_PRO) {
+      return refuse(`${field} requires ${SEEDANCE_15_PRO} on this tool — got ${selectedModel}.`);
+    }
+  }
+  for (const [field, value] of [["safety_identifier", safety_identifier], ["watermark", watermark], ["return_last_frame", return_last_frame]] as const) {
+    if (value !== undefined && !isSeedance) {
+      return refuse(`${field} requires a Seedance model — got ${selectedModel}.`);
+    }
+  }
+
+  // Resolution ceilings, per model. Seedance and Grok both honour the
+  // parameter and are checked against their own supported sets. A model
+  // with no resolution table (Sora was the last, retired 2026-11-02) has
+  // it DROPPED from the body below rather than rejected — forwarding it
+  // there earned a gateway 400, which is the opposite of "ignored".
+  const seedanceRes = SEEDANCE_RESOLUTIONS[selectedModel] ?? GROK_RESOLUTIONS[selectedModel];
+  if (resolution && seedanceRes && !seedanceRes.resolutions.has(resolution)) {
+    return refuse(`${selectedModel} does not render ${resolution}. ${seedanceRes.note}. Supported: ${[...seedanceRes.resolutions].join(", ")}.`);
+  }
+
+  const billedSeconds = duration_seconds ?? VIDEO_DEFAULT_DURATION[selectedModel] ?? 8;
+
+  // Duration window — the gateway 400s these before quoting, so failing
+  // here just replaces a round trip with a specific message.
+  const range = VIDEO_DURATION_RANGE[selectedModel];
+  if (range) {
+    if (billedSeconds < range.min || billedSeconds > range.max) {
+      return refuse(`${selectedModel} supports ${range.min}-${range.max}s — got duration_seconds=${billedSeconds}.${range.max < 30 ? " For longer clips use bytedance/seedance-2.5 (up to 30s)." : ""}`);
+    }
+  }
+
+  // Image input is NOT discounted upstream on Seedance (only video-to-video
+  // is), so text-to-video and image-to-video share one per-second rate.
+  let usd: number;
+  try {
+    usd = estimateVideoCost(selectedModel, billedSeconds, resolution, { videos: reference_videos?.length, audios: reference_audios?.length });
+  } catch (err) {
+    return refuse(err instanceof Error ? err.message : String(err));
+  }
+  return { ok: true, usd, model: selectedModel, billedSeconds, hasResolutionTable: Boolean(seedanceRes) };
+}
+
 export function registerVideoTool(server: McpServer, budget: BudgetState, jobs: JobRegistry = defaultJobRegistry): void {
   server.registerTool(
     "blockrun_video",
@@ -532,164 +713,11 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
       let pin: { rail: JobRail; apiBase: string } | undefined;
       const accountRail = () => (pin ? pin.rail === "account" : isApiKeyMode());
       try {
-        const selectedModel = model || "xai/grok-imagine-video";
-
-        const reject = (text: string) => ({ content: [{ type: "text" as const, text: formatError(text) }], isError: true });
-
-        // A retired id is answered first: no budget reserved, no quote asked.
-        // The schema enum no longer offers it, but a direct or stale-schema
-        // invocation must still get a named replacement, not a guessed price.
-        if (Object.hasOwn(RETIRED_VIDEO_MODELS, selectedModel)) return reject(RETIRED_VIDEO_MODELS[selectedModel]);
-        const refs = Boolean(reference_image_urls?.length || reference_videos?.length || reference_audios?.length);
-
-        // Answered BEFORE every other guard, because the rail fact dominates
-        // them. Reference media is an api.blockrun.ai capability: BOTH wallet
-        // gateways answer any reference_* field with a 400 before quoting
-        // (blockrun#728, blockrun-sol#374; live-probed 2026-09-26 on
-        // blockrun.ai and sol.blockrun.ai). Ranked below the frame-seed guards
-        // it cost three round trips to learn the one thing that mattered — a
-        // 2.5 reference request with last_frame_url was told to add image_url,
-        // then that frame seeds and references do not mix, and only then that
-        // the rail cannot serve it at all.
-        if (refs && !isApiKeyMode()) {
-          return reject(`Reference media (reference_image_urls / reference_videos / reference_audios) is served only by the BlockRun account rail (api.blockrun.ai). The Base and Solana gateways refuse it with a 400 before quoting. Set BLOCKRUN_API_KEY to use the account rail, or drop the reference fields — image_url / last_frame_url frame seeding works on the wallet rails. No payment was taken.`);
-        }
-
-        // Second for the same reason: with references present, every
-        // frame-seed guard below answers the wrong question. A reference
-        // request carrying last_frame_url and no image_url was told to add
-        // image_url, and only on the resubmit that frame seeds and references
-        // do not mix at all.
-        if (refs && (image_url || last_frame_url || real_face_asset_id)) {
-          return reject(`Reference inputs cannot be combined with frame seeds — reference mode and first-frame seeding are mutually exclusive. Drop ${[image_url && "image_url", last_frame_url && "last_frame_url", real_face_asset_id && "real_face_asset_id"].filter(Boolean).join(" / ")}, and pass character or style images as reference_image_urls instead.`);
-        }
-
-        // RealFace guardrails — fail fast client-side instead of round-tripping a 400.
-        if (real_face_asset_id) {
-          if (!REALFACE_MODELS.has(selectedModel)) {
-            return {
-              content: [{ type: "text", text: formatError(`Model ${selectedModel} does not support RealFace assets. Use ${[...REALFACE_MODELS].join(", ")}.`) }],
-              isError: true,
-            };
-          }
-          if (image_url) {
-            return {
-              content: [{ type: "text", text: formatError("Pass exactly one of real_face_asset_id or image_url — both seed the first frame.") }],
-              isError: true,
-            };
-          }
-        }
-
-        // first-and-last-frame interpolation needs a first frame (image_url) and
-        // can't be combined with a RealFace seed.
-        if (last_frame_url) {
-          if (!FIRST_LAST_FRAME_MODELS.has(selectedModel)) {
-            return {
-              // Model list read off the SET, not retyped: 2.5 joined it in
-              // 0.53.0 and the hand-maintained sentence did not follow.
-              content: [{ type: "text", text: formatError(`Model ${selectedModel} does not support first-and-last-frame interpolation (last_frame_url). Use ${[...FIRST_LAST_FRAME_MODELS].join(", ")}.`) }],
-              isError: true,
-            };
-          }
-          // sol.blockrun.ai is a separate deploy and has not taken 2.5 into
-          // its first-and-last-frame list: it answers 400 "does not support
-          // first-and-last-frame video" before quoting, where Base quotes the
-          // same body (both probed unsigned 2026-09-29; 2.0 / 2.0-fast /
-          // 2.0-mini / 1.5-pro quote on both). Refused here by name instead
-          // of surfacing as "the endpoint did not return a quote".
-          if (selectedModel === SEEDANCE_25 && !isApiKeyMode() && getChain() === "solana") {
-            return reject(`${SEEDANCE_25} first-and-last-frame (last_frame_url) is not served by the Solana gateway yet — it refuses the request before quoting. Use it on Base (blockrun_wallet action:"chain" chain:"base") or the account rail (BLOCKRUN_API_KEY), or pick ${[...FIRST_LAST_FRAME_MODELS].filter((m) => m !== SEEDANCE_25).join(", ")}, which support it on Solana. No payment was taken.`);
-          }
-          if (!image_url) {
-            return {
-              content: [{ type: "text", text: formatError("last_frame_url (first-and-last-frame interpolation) requires image_url as the first frame.") }],
-              isError: true,
-            };
-          }
-          if (real_face_asset_id) {
-            return {
-              content: [{ type: "text", text: formatError("last_frame_url cannot be combined with real_face_asset_id.") }],
-              isError: true,
-            };
-          }
-        }
-
-        // Reference media and the new output controls, checked BEFORE the SSRF
-        // loop below: those are up to 36 sequential DNS resolutions, and a
-        // combination this tool will refuse anyway must not pay for them. Same
-        // shape as the RealFace / last_frame_url guards above — a returned
-        // formatError, never a throw: a throw lands in the catch's money
-        // classifier and comes back as "Video generation failed", which reads
-        // like a render died when in fact nothing left the machine.
-        const media = Boolean(reference_videos?.length || reference_audios?.length);
-        const isSeedance = selectedModel.startsWith("bytedance/seedance-");
-        // hasOwn, not `!== undefined`: a prototype key ("constructor") would
-        // otherwise read as a function here, clear the support check below and
-        // make `length > <function>` a NaN-false that bypasses the count cap.
-        // Unreachable behind the zod enum today; the estimator's tables are
-        // guarded the same way for the same reason.
-        const referenceImageLimit = Object.hasOwn(REFERENCE_IMAGE_LIMIT, selectedModel) ? REFERENCE_IMAGE_LIMIT[selectedModel] : undefined;
-
-        if (reference_image_urls?.length) {
-          // Two remedies, two messages: "wrong model" and "too many for this
-          // model" are not the same fix, and one shared string left the caller
-          // unable to tell whether to drop an image or switch model.
-          if (referenceImageLimit === undefined) {
-            return reject(`Model ${selectedModel} does not accept reference images (reference_image_urls). Supported: ${Object.keys(REFERENCE_IMAGE_LIMIT).join(", ")}.`);
-          }
-          if (reference_image_urls.length > referenceImageLimit) {
-            return reject(`${selectedModel} accepts at most ${referenceImageLimit} reference images — got ${reference_image_urls.length}.`);
-          }
-        }
-        if (media && !REFERENCE_MEDIA_MODELS.has(selectedModel)) {
-          return reject(`Model ${selectedModel} does not accept reference video or audio clips. Supported: ${[...REFERENCE_MEDIA_MODELS].join(", ")}.`);
-        }
-        if (reference_audios?.length && !reference_image_urls?.length && !reference_videos?.length) {
-          return reject("Reference audio requires a reference image or video — combine reference_audios with reference_image_urls or reference_videos.");
-        }
-        if (bitrate_mode !== undefined && !BITRATE_MODE_MODELS.has(selectedModel)) {
-          return reject(`bitrate_mode requires a Seedance 2.x model — got ${selectedModel}. Supported: ${[...BITRATE_MODE_MODELS].join(", ")}.`);
-        }
-        if (output_format !== undefined && selectedModel !== SEEDANCE_25) {
-          return reject(`output_format requires ${SEEDANCE_25} — got ${selectedModel}. Every other model returns MP4.`);
-        }
-        for (const [field, value] of [["seed", seed], ["camera_fixed", camera_fixed]] as const) {
-          if (value !== undefined && selectedModel !== SEEDANCE_15_PRO) {
-            return reject(`${field} requires ${SEEDANCE_15_PRO} on this tool — got ${selectedModel}.`);
-          }
-        }
-        for (const [field, value] of [["safety_identifier", safety_identifier], ["watermark", watermark], ["return_last_frame", return_last_frame]] as const) {
-          if (value !== undefined && !isSeedance) {
-            return reject(`${field} requires a Seedance model — got ${selectedModel}.`);
-          }
-        }
-
-        // Resolution ceilings, per model. Seedance and Grok both honour the
-        // parameter and are checked against their own supported sets. A model
-        // with no resolution table (Sora was the last, retired 2026-11-02) has
-        // it DROPPED from the body below rather than rejected — forwarding it
-        // there earned a gateway 400, which is the opposite of "ignored".
-        const seedanceRes = SEEDANCE_RESOLUTIONS[selectedModel] ?? GROK_RESOLUTIONS[selectedModel];
-        if (resolution && seedanceRes && !seedanceRes.resolutions.has(resolution)) {
-          return {
-            content: [{ type: "text", text: formatError(`${selectedModel} does not render ${resolution}. ${seedanceRes.note}. Supported: ${[...seedanceRes.resolutions].join(", ")}.`) }],
-            isError: true,
-          };
-        }
-
-        const billedSeconds = duration_seconds ?? VIDEO_DEFAULT_DURATION[selectedModel] ?? 8;
-
-        // Duration window — the gateway 400s these before quoting, so failing
-        // here just replaces a round trip with a specific message.
-        const range = VIDEO_DURATION_RANGE[selectedModel];
-        if (range) {
-          if (billedSeconds < range.min || billedSeconds > range.max) {
-            return {
-              content: [{ type: "text", text: formatError(`${selectedModel} supports ${range.min}-${range.max}s — got duration_seconds=${billedSeconds}.${range.max < 30 ? " For longer clips use bytedance/seedance-2.5 (up to 30s)." : ""}`) }],
-              isError: true,
-            };
-          }
-        }
+        // Every pre-gate check that needs no I/O, and the reserve — shared with
+        // blockrun_quote (videoPreflight above).
+        const pre = videoPreflight({ model, image_url, real_face_asset_id, duration_seconds, resolution, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame });
+        if (!pre.ok) return { content: [{ type: "text" as const, text: formatError(pre.reason) }], isError: true };
+        const { model: selectedModel, billedSeconds } = pre;
 
         // SSRF guard on caller-supplied URLs, mirroring blockrun_image
         // (src/tools/image.ts). This process never fetches these URLs — the
@@ -734,9 +762,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
           }
         }
 
-        // Image input is NOT discounted upstream on Seedance (only video-to-video
-        // is), so text-to-video and image-to-video share one per-second rate.
-        estimatedCost = estimateVideoCost(selectedModel, billedSeconds, resolution, { videos: reference_videos?.length, audios: reference_audios?.length });
+        estimatedCost = pre.usd;
         gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {
@@ -779,7 +805,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // Sent for every model that has a resolution table (Seedance + Grok —
         // today, every offered model). A model without one is not sent it: the
         // gateway 400'd a resolution sent to Sora, so "ignored" means omitted.
-        if (resolution !== undefined && seedanceRes) body.resolution = resolution;
+        if (resolution !== undefined && pre.hasResolutionTable) body.resolution = resolution;
         if (aspect_ratio !== undefined) body.aspect_ratio = aspect_ratio;
         if (last_frame_url) body.last_frame_url = last_frame_url;
         // Pass-throughs, forwarded under their own names when the caller set
@@ -864,6 +890,8 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
               submitMaySettle: false,
               what: "Video generation",
               tool: "blockrun_video",
+              // The signer's own ceiling, under the quote check below.
+              maxAmount: quoteCeilingAtomic(estimatedCost),
               onQuote: (solQuotedUsd, quoteDetails) => {
                 // Capture for the give-up path below: on Solana the quote is
                 // only ever seen inside the helper, and the catch needs it to
@@ -1026,6 +1054,8 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
             // The SDK refuses a 402 whose asset is not USDC on this network.
             asset: details.asset,
             extra: details.extra,
+            // Second guard: the signer itself refuses past the tolerance.
+            maxAmount: quoteCeilingAtomic(estimatedCost),
           }
         );
 

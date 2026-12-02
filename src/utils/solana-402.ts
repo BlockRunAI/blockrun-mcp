@@ -84,7 +84,7 @@ import { fetchWithTimeout } from "./http.js";
 import { ORIGIN_DID_NOT_ANSWER } from "./uncharged.js";
 import { JobFailedError, notifyProgress, pollTimeoutFor, type AsyncJobProgress } from "./poll.js";
 import { resolveSolanaKey } from "./wallet.js";
-import { amountToUsd } from "./budget.js";
+import { amountToUsd, parseAtomicUsdc } from "./budget.js";
 import { BilledJobError, retryAfterMs } from "./api-key-call.js";
 import { createPollSigner, pollRouteFor, type PollSigner } from "./poll-ownership.js";
 import { assertRailNetwork, assertSolanaUsdc, authorizationSeconds, quotedMaxTimeoutSeconds } from "./payment-terms.js";
@@ -351,6 +351,14 @@ export interface SolanaPaidAsyncPostOptions extends PaidRequestHooks {
    * swallowed (notifyProgress), so it cannot change what is signed or booked.
    */
   onProgress?: (progress: AsyncJobProgress) => void;
+  /**
+   * The most the signer may authorize, in atomic USDC — the caller's tolerance
+   * ceiling (utils/budget.ts, quoteCeilingAtomic). Handed to the SDK's payload
+   * builder, which refuses a larger amount before signing: a second guard
+   * under the caller's own check of the quote, on every signature this helper
+   * makes for the job (submit and paid polls alike).
+   */
+  maxAmount?: bigint;
 }
 
 type SolanaPaymentContext = {
@@ -396,6 +404,7 @@ async function signSolanaChallenge(
   context: SolanaPaymentContext,
   url: string,
   privateKey: string,
+  maxAmount?: bigint,
 ): Promise<string> {
   const apiUrl = SolanaLLMClient.SOLANA_API_URL;
   const { paymentRequired, details } = context;
@@ -419,6 +428,7 @@ async function signSolanaChallenge(
       maxTimeoutSeconds: context.maxTimeoutSeconds,
       extra: details.extra as Record<string, unknown>,
       ...(extensions ? { extensions } : {}),
+      ...(maxAmount !== undefined ? { maxAmount } : {}),
     },
   );
 }
@@ -439,8 +449,11 @@ export async function solanaPaidPost(
      * is parsed but BEFORE anything is signed or paid. Throw from here to abort
      * without paying — e.g. to re-check the real price against a budget cap when
      * the Solana gateway's marked-up amount exceeds the caller's estimate.
+     * An unreadable amount never reaches it: that is refused first.
      */
     onQuote?: (quotedUsd: number | null, details: ReturnType<typeof extractPaymentDetails>) => void;
+    /** As SolanaPaidAsyncPostOptions.maxAmount: the signer's own ceiling. */
+    maxAmount?: bigint;
   },
 ): Promise<SolanaPaidPostResult> {
   const privateKey = await requireSolanaKey();
@@ -469,8 +482,15 @@ export async function solanaPaidPost(
   // Hand the caller the REAL quoted price before we sign/pay, so it can re-check
   // the marked-up Solana amount against its budget cap and abort (by throwing)
   // if it would overshoot — the amount is only known now, after the quote.
+  // An amount this process cannot read is refused unsigned, as the async
+  // helper below and the Base video path do. Handing the caller a null used
+  // to skip its quote check and its budget re-reserve while the signer read
+  // the amount on its own terms — a ["5000000"] array signed $5.00.
+  if (context.paidUsd === null) {
+    throw new Error(`The gateway's Solana quote carried an unreadable amount (${JSON.stringify(context.details.amount)}); refusing to sign it. No charge was made.`);
+  }
   opts?.onQuote?.(context.paidUsd, context.details);
-  const paymentPayload = await signSolanaChallenge(context, url, privateKey);
+  const paymentPayload = await signSolanaChallenge(context, url, privateKey, opts?.maxAmount);
 
   // Step 2: paid request. The signed SPL transaction embeds a recent blockhash
   // (~60-90s validity); the gateway settles optimistically in parallel with
@@ -581,7 +601,7 @@ export async function solanaPaidAsyncPost(
   }
   opts.onQuote?.(original.paidUsd, original.details);
 
-  let paymentPayload = await signSolanaChallenge(original, url, privateKey);
+  let paymentPayload = await signSolanaChallenge(original, url, privateKey, opts.maxAmount);
   // When the signature in use was signed. Delivery polls re-sign past
   // SOLANA_ASYNC_SIGNATURE_MAX_AGE_MS: the gateway simulates the transaction.
   let paymentSignedAt = Date.now();
@@ -852,7 +872,7 @@ export async function solanaPaidAsyncPost(
           const originalFeePayer = (original.details.extra as { feePayer?: string } | undefined)?.feePayer;
           const freshFeePayer = (fresh.details.extra as { feePayer?: string } | undefined)?.feePayer;
           if (
-            String(fresh.details.amount) !== String(original.details.amount) ||
+            parseAtomicUsdc(fresh.details.amount) !== parseAtomicUsdc(original.details.amount) ||
             fresh.details.recipient !== original.details.recipient ||
             freshFeePayer !== originalFeePayer
           ) {
@@ -861,7 +881,7 @@ export async function solanaPaidAsyncPost(
           lastStatus = "completed";
           notifyProgress(opts.onProgress, { status: lastStatus });
           try {
-            paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey);
+            paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey, opts.maxAmount);
             paymentSignedAt = Date.now();
           } catch {
             // Nothing left the machine. The next proof poll gets the same
@@ -897,7 +917,7 @@ export async function solanaPaidAsyncPost(
     if (resignBeforeNextPaidPoll && completionPhase) {
       resignBeforeNextPaidPoll = false;
       try {
-        paymentPayload = await signSolanaChallenge(original, url, privateKey);
+        paymentPayload = await signSolanaChallenge(original, url, privateKey, opts.maxAmount);
         paymentSignedAt = Date.now();
       } catch {
         // Keep the previous signature; the gateway's answer to it decides.
@@ -920,7 +940,7 @@ export async function solanaPaidAsyncPost(
         }
         try {
           // Pinned like every re-sign: the submit's amount, recipient, fee payer.
-          paymentPayload = await signSolanaChallenge(original, url, privateKey);
+          paymentPayload = await signSolanaChallenge(original, url, privateKey, opts.maxAmount);
           paymentSignedAt = Date.now();
           deliverySignaturesLeft--;
           deliveryResign = false;
@@ -1045,13 +1065,13 @@ export async function solanaPaidAsyncPost(
       const originalFeePayer = (original.details.extra as { feePayer?: string } | undefined)?.feePayer;
       const freshFeePayer = (fresh.details.extra as { feePayer?: string } | undefined)?.feePayer;
       if (
-        String(fresh.details.amount) !== String(original.details.amount) ||
+        parseAtomicUsdc(fresh.details.amount) !== parseAtomicUsdc(original.details.amount) ||
         fresh.details.recipient !== original.details.recipient ||
         freshFeePayer !== originalFeePayer
       ) {
         throw giveUp("The refreshed poll challenge changed the payment amount, recipient or fee payer; refusing to re-authorize it.", "No charge was made.");
       }
-      paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey);
+      paymentPayload = await signSolanaChallenge(fresh, pollUrl.toString(), privateKey, opts.maxAmount);
       paymentSignedAt = Date.now();
       continue;
     }

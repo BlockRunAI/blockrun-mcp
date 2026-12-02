@@ -402,18 +402,66 @@ export function recordSpending(budget: BudgetState, cost: number, agentId?: stri
 }
 
 /**
+ * An x402 `amount` as atomic USDC (6 decimals on Base, Solana and Arc), or
+ * null when it is not one. STRICT on purpose: only a string of decimal digits,
+ * or a non-negative safe-integer number.
+ *
+ * The amount is what gets SIGNED, and the SDK's payload builders do
+ * `BigInt(amount)` — which is far more permissive than the checks that used to
+ * read it. A JSON array `["5000000"]` is NaN to Number() (so the old reader
+ * returned null and every caller skipped its quote check and its budget
+ * re-reserve) and 5000000n to BigInt(): a $5.00 payment was signed against a
+ * $0.0545 estimate and a $0.10 cap, and booked at the estimate. "5e6" and
+ * "0x4c4b40" disagreed between the two the other way. One reading, used by
+ * the check and the signature alike, closes the gap between them.
+ */
+export function parseAtomicUsdc(amount: unknown): bigint | null {
+  if (typeof amount === "string") return /^[0-9]+$/.test(amount) ? BigInt(amount) : null;
+  if (typeof amount === "number") return Number.isSafeInteger(amount) && amount >= 0 ? BigInt(amount) : null;
+  return null;
+}
+
+/**
  * Convert an x402 `details.amount` (atomic USDC base units — USDC has 6 decimals
  * on both Base and Solana) to a USD figure. Returns null when the amount is
- * missing or unparseable so callers fall back to their pre-call estimate instead
- * of silently recording $0 for a call that actually settled on-chain.
+ * missing, zero, or not a strict atomic amount (see parseAtomicUsdc) so callers
+ * fall back to their pre-call estimate instead of silently recording $0 for a
+ * call that actually settled on-chain — and so a paid path can refuse to sign
+ * an amount it could not read (readableQuoteUsd).
  */
 export function amountToUsd(amount: unknown): number | null {
-  const n =
-    typeof amount === "string" ? Number(amount)
-    : typeof amount === "number" ? amount
-    : NaN;
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return n / 1_000_000;
+  const atomic = parseAtomicUsdc(amount);
+  if (atomic === null || atomic <= 0n) return null;
+  return Number(atomic) / 1_000_000;
+}
+
+/**
+ * The quoted USD of a 402 a paid path is about to SIGN, or a throw. Every
+ * manual-402 path calls this before any other check on the quote: an amount it
+ * cannot read is refused unsigned, never waved past assertQuoteNearEstimate
+ * (which does not judge null) and the budget re-reserve. The message carries
+ * "no charge was made" so formatError does not add funding advice.
+ */
+export function readableQuoteUsd(amount: unknown, what: string): number {
+  const usd = amountToUsd(amount);
+  if (usd === null) {
+    throw new Error(
+      `The gateway's 402 quote for ${what} carried an unreadable amount (${JSON.stringify(amount)}). ` +
+        `Refusing to sign a payment for an amount that could not be validated — no charge was made. ` +
+        `This is a gateway fault; retry, and report it if it persists.`,
+    );
+  }
+  return usd;
+}
+
+/**
+ * The tolerance ceiling for `estimateUsd` in atomic USDC, for the SDK payload
+ * builders' `maxAmount`: a second, independent guard under the check above, so
+ * the signer itself refuses an amount past what assertQuoteNearEstimate allows.
+ * Rounded UP to the micro-unit so it never refuses a quote the check passed.
+ */
+export function quoteCeilingAtomic(estimateUsd: number): bigint {
+  return BigInt(Math.ceil(quoteToleranceCeiling(estimateUsd) * 1e6 - 1e-6));
 }
 
 /**

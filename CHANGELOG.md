@@ -87,13 +87,47 @@ handler now calls, and the quote calls the same function:
 `chatReserveUsd`, `imagePreflight`, `speechPreflight`, `realfacePreflight`,
 `searchPreflight` (rail-aware: Arc still bills per source), `exaPreflight`,
 `marketsPreflight`, `pricePreflight`, `defiPreflight`, `rpcPreflight`,
-`phonePreflight` and `modalPreflight`; video and music quote the exported
-`estimateVideoCost` and `MUSIC_COST` their handlers reserve.
-`test/quote-parity.test.ts` drives every paid tool's real handler on Base,
-Solana, Arc and the account rail, reads what it reserved off the ledger at the
-spend dialog, and holds the quote to it.
+`phonePreflight`, `modalPreflight` and `videoPreflight` (retired models,
+rail-only reference media, RealFace / first-and-last-frame / reference
+combinations, per-model resolution sets and duration windows, then the
+estimate; only the DNS-based URL check stays in the handler). Music quotes
+the `MUSIC_COST` its handler reserves, and the Polymarket fund fee shares
+`fundPreflight`'s amount checks. `test/quote-parity.test.ts` drives every
+paid tool's real handler on Base, Solana, Arc and the account rail, reads what
+it reserved off the ledger at the spend dialog, and holds the quote to it,
+refusals included.
+
+The balance line distinguishes a wallet that could not be READ (a locked or
+ACL-denied keychain) from one that does not exist, and never suggests
+creating a new wallet for the former.
 
 `blockrun_quote` is in every profile, so the server now ships 20 tools.
+
+### Fixed — a 402 amount this server cannot read is never signed
+
+The checks on a manual-402 quote read the amount with `Number()`, and the
+SDK's signers read it with `BigInt()`. A JSON array `["5000000"]` is NaN to
+the first and 5000000n to the second. `amountToUsd` returned null, which
+`assertQuoteNearEstimate` does not judge and the budget re-reserve skips, so
+the amount was signed unchecked. `blockrun_speech` signed $5.00 against a
+$0.0545 estimate and a $0.10 cap, and booked $0.0545. The same gap was open
+on Base/Arc music, speech and realface, and on Solana speech and realface
+(`solanaPaidPost`).
+
+- **One strict reader.** `parseAtomicUsdc` accepts only a string of decimal
+  digits or a non-negative safe integer. `amountToUsd` and the Solana
+  challenge parser use it. Every manual-402 path reads the quote through
+  `readableQuoteUsd` before any other check, and refuses an unreadable amount
+  unsigned ("no charge was made"), as video and the Solana async helper
+  already did. `solanaPaidPost` now refuses a null amount itself. The async
+  helper's check that a fresh poll challenge did not change the amount now
+  compares parsed values, not `String()`.
+- **The signer is a second guard.** Every hand-built payment (Base/Arc
+  video, music, speech and realface; every Solana signature, polls
+  included) passes `maxAmount` at the quote tolerance ceiling to
+  `createPaymentPayload` / `createSolanaPaymentPayload`. The SDK then refuses
+  any larger amount before signing, whatever the caller's check concluded.
+  The onramp's $0 authorization passes `maxAmount: 0n`.
 
 ## 0.57.0
 

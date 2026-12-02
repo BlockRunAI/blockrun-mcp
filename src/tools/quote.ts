@@ -38,7 +38,7 @@ import { isAnthropicModel } from "./chat-anthropic.js";
 import { imagePreflight } from "./image.js";
 import { MUSIC_COST } from "./music.js";
 import { speechPreflight } from "./speech.js";
-import { estimateVideoCost } from "./video.js";
+import { videoPreflight } from "./video.js";
 import { realfacePreflight } from "./realface.js";
 import { searchPreflight } from "./search.js";
 import { exaPreflight } from "./exa.js";
@@ -48,7 +48,7 @@ import { defiPreflight } from "./defi.js";
 import { rpcPreflight } from "./rpc.js";
 import { phonePreflight } from "./phone.js";
 import { modalPreflight } from "./modal.js";
-import { FUND_FEE_USD } from "../utils/polymarket/fund.js";
+import { FUND_FEE_USD, fundPreflight } from "../utils/polymarket/fund.js";
 
 /** How long the balance read may take before the quote answers without it. */
 export const QUOTE_BALANCE_TIMEOUT_MS = 3_000;
@@ -98,6 +98,9 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
     const walletBlock = requireWalletMode("Polymarket trading");
     if (walletBlock) return { kind: "refused", reason: walletBlock };
     if (a.action === "fund") {
+      // The amount checks fund runs before any RPC or signature, dry run or not.
+      const pre = fundPreflight(a.amount_usd);
+      if (!pre.ok) return { kind: "refused", reason: pre.reason };
       if (a.confirm !== true) {
         return { kind: "free", why: "Without confirm:true, fund is a dry run: nothing is reserved, signed or charged." };
       }
@@ -109,7 +112,7 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
           `BlockRun's only Polymarket charge: a flat $${FUND_FEE_USD} gateway fee (it also pays the Base gas), paid by x402 from your Base wallet whatever chain is active, and metered by this budget. ` +
           `The deposit itself ($${typeof a.amount_usd === "number" ? a.amount_usd.toFixed(2) : "amount_usd"}) is your own Base USDC moving into your own Polymarket vault: not a charge, not metered by the budget.`,
         notes: [
-          "fund still checks, when called, that amount_usd is at least the bridge minimum and within POLYMARKET_MAX_FUND_USD, that the vault is deployed, that the Base wallet holds the deposit plus the fee, and that no earlier funding is still pending — each refuses before anything is signed.",
+          "fund still checks, when called, that the vault is deployed, that the Base wallet holds the deposit plus the fee, and that no earlier funding is still pending — each refuses before anything is signed.",
         ],
       };
     }
@@ -193,30 +196,18 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
   },
 
   video: (a, rail) => {
-    let usd: number;
-    try {
-      usd = estimateVideoCost(a.model, a.duration_seconds, a.resolution, {
-        videos: a.reference_videos?.length,
-        audios: a.reference_audios?.length,
-      });
-    } catch (err) {
-      return { kind: "refused", reason: err instanceof Error ? err.message : String(err) };
-    }
-    const refs = Boolean(a.reference_image_urls?.length || a.reference_videos?.length || a.reference_audios?.length);
-    const notes = [
-      "blockrun_video still checks, when called, each model's resolution and duration range, RealFace / first-and-last-frame / reference combinations and URL safety; those refuse before anything is reserved.",
-    ];
-    if (refs && rail !== "account") {
-      notes.unshift("Reference media is served only on the account rail (BLOCKRUN_API_KEY): on this rail blockrun_video refuses it before payment.");
-    }
+    const pre = videoPreflight(a as Parameters<typeof videoPreflight>[0]);
+    if (!pre.ok) return { kind: "refused", reason: pre.reason };
     return {
       kind: "priced",
-      usd,
+      usd: pre.usd,
       billing:
         rail === "account"
           ? "Billed to your BlockRun credit when the gateway ACCEPTS the job: a job that fails or outlives the poll budget is still charged (the error names it)."
           : "The wallet rails settle only when the finished video is returned: a failed job is not charged. Seedance is token-priced, so the 402 is the real price — re-reserved against the budget and refused unsigned above max_usd.",
-      notes,
+      notes: [
+        "blockrun_video still checks, when called, that every caller-supplied URL resolves to a public host (a DNS lookup this quote does not make); a private address is refused before anything is reserved.",
+      ],
     };
   },
 
@@ -305,7 +296,18 @@ async function readBalance(chain: PaymentChain, deps: QuoteDeps): Promise<{ usd:
   });
   try {
     const lookup = (async () => {
-      const address = await (deps.walletAddress ?? existingWalletAddress)(chain);
+      let address: string | null;
+      try {
+        address = await (deps.walletAddress ?? existingWalletAddress)(chain);
+      } catch (err) {
+        // A store that could not be READ is not an absent wallet: the funded
+        // one is most likely still there. Never send the user to create one.
+        return {
+          usd: null,
+          note: `Could not read the ${chain} wallet (${err instanceof Error ? err.message : String(err)}). ` +
+            `The wallet may well exist — unlock the keychain or check ~/.blockrun, and do not create a new one.`,
+        };
+      }
       if (!address) return { usd: null, note: `No ${chain} wallet exists yet — blockrun_wallet action:"setup" creates one.` };
       const usd = await (deps.balance ?? getChainBalance)(chain, address);
       return usd === null ? { usd: null, note: "Balance unavailable: the RPC did not answer." } : { usd };

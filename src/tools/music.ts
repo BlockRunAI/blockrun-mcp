@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, hasLabelledServerStatus } from "../utils/errors.js";
@@ -251,6 +251,8 @@ Returns a permanent BlockRun-hosted URL.`,
             // agent that re-running blockrun_video would charge a new job.
             what: "Music generation",
             tool: "blockrun_music",
+            // The signer's own ceiling, under the quote check below.
+            maxAmount: quoteCeilingAtomic(MUSIC_COST),
             // The helper offers this hook and music passed nothing, so the
             // guard fired against no one and the SPL transfer was signed for
             // whatever the quote said (audit round 2).
@@ -317,7 +319,9 @@ Returns a permanent BlockRun-hosted URL.`,
         // Network = the active rail, lifetime within the ceiling — refused
         // unsigned otherwise (utils/payment-terms.ts).
         const terms = evmPaymentTerms(paymentRequired, details, rail, MUSIC_PAYMENT_AUTH_SECONDS);
-        quotedUsd = amountToUsd(details.amount);
+        // Read strictly, and refused unsigned when unreadable: a null used to
+        // skip both checks below while the signer read the amount on its own.
+        quotedUsd = readableQuoteUsd(details.amount, `${model} music`);
 
         // WHAT was quoted, before how much. 0.49.0 added this to video (both
         // rails) and image (Solana) and left the identical hand-rolled flows
@@ -357,6 +361,8 @@ Returns a permanent BlockRun-hosted URL.`,
             // The SDK refuses a 402 whose asset is not USDC on this network.
             asset: details.asset,
             extra: details.extra,
+            // Second guard: the signer itself refuses past the tolerance.
+            maxAmount: quoteCeilingAtomic(MUSIC_COST),
           }
         );
 

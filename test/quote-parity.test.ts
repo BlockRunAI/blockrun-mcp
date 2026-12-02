@@ -228,6 +228,16 @@ const CASES: Array<{ tool: string; label: string; args: Record<string, unknown> 
   { tool: "blockrun_video", label: "seedance-2.0 4K 10s", args: { prompt: "x", model: "bytedance/seedance-2.0", resolution: "4K", duration_seconds: 10 } },
   { tool: "blockrun_video", label: "grok 1.5 at 1080p, 12s", args: { prompt: "x", model: "xai/grok-imagine-video-1.5", resolution: "1080p", duration_seconds: 12 } },
   { tool: "blockrun_video", label: "seedance-2.5 default duration", args: { prompt: "x", model: "bytedance/seedance-2.5" } },
+  // Refused before the gate (videoPreflight) — on every rail, or on some:
+  { tool: "blockrun_video", label: "reference images (account rail only)", args: { prompt: "x", model: "bytedance/seedance-2.0-mini", reference_image_urls: ["https://example.com/a.png"] } },
+  { tool: "blockrun_video", label: "reference audio without an image or video", args: { prompt: "x", model: "bytedance/seedance-2.0-mini", reference_audios: [{ url: "https://example.com/a.mp3" }] } },
+  { tool: "blockrun_video", label: "grok at 60s", args: { prompt: "x", duration_seconds: 60 } },
+  { tool: "blockrun_video", label: "grok at 1080p", args: { prompt: "x", resolution: "1080p" } },
+  { tool: "blockrun_video", label: "seedance-2.0-fast at 4K", args: { prompt: "x", model: "bytedance/seedance-2.0-fast", resolution: "4K" } },
+  { tool: "blockrun_video", label: "seedance-2.5 first/last frame (not on Solana)", args: { prompt: "x", model: "bytedance/seedance-2.5", image_url: "https://example.com/a.png", last_frame_url: "https://example.com/b.png" } },
+  { tool: "blockrun_video", label: "last frame without a first", args: { prompt: "x", model: "bytedance/seedance-2.0", last_frame_url: "https://example.com/b.png" } },
+  { tool: "blockrun_video", label: "RealFace on grok", args: { prompt: "x", real_face_asset_id: "ta_abc123" } },
+  { tool: "blockrun_video", label: "seed on a non-1.5-pro model", args: { prompt: "x", model: "bytedance/seedance-2.0", seed: 7 } },
   // realface
   { tool: "blockrun_realface", label: "portrait", args: { action: "portrait", name: "Ava", image_url: "https://example.com/ava.png" } },
   { tool: "blockrun_realface", label: "enroll", args: { action: "enroll", name: "Ava", image_url: "https://example.com/ava.png", group_id: "legacy_rf_123" } },
@@ -495,6 +505,27 @@ test("the real address lookup never mints a wallet", async () => {
   }
 });
 
+test("a wallet that cannot be READ is not reported as a wallet that does not exist", async () => {
+  useRail("base");
+  const local = new Map<string, Handler>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const s = { registerTool: (n: string, _c: unknown, h: Handler) => { local.set(n, h); }, server: { getClientCapabilities: () => ({}) } } as any;
+  captureToolSchemas(s);
+  registerMusicTool(s, budget);
+  registerQuoteTool(s, budget, {
+    walletAddress: async () => { throw new Error("could not read the wallet key from the OS keychain (User interaction is not allowed.)"); },
+    balance: async () => { throw new Error("must not read a balance without an address"); },
+  });
+  const q = await local.get("blockrun_quote")!({ tool: "music", args: { prompt: "x" } }, {});
+  const note = String(q.structuredContent.balance_note);
+  assert.equal(q.structuredContent.balance_usd, null);
+  assert.match(note, /Could not read the base wallet/);
+  assert.match(note, /keychain/);
+  assert.match(note, /do not create a new one/);
+  assert.doesNotMatch(note, /No base wallet exists yet|creates one/);
+  assert.equal(q.structuredContent.estimate_usd, MUSIC_COST, "the quote itself is unaffected");
+});
+
 test("per-tool billing notes say when the money moves", async () => {
   useRail("base");
   assert.match(String((await quote("video", { prompt: "x" })).structuredContent!.billing_note), /only when the finished video is returned/);
@@ -503,7 +534,9 @@ test("per-tool billing notes say when the money moves", async () => {
   useRail("solana");
   assert.match(String((await quote("music", { prompt: "x" })).structuredContent!.billing_note), /ACCEPTS the job/);
   const refs = await quote("video", { prompt: "x", model: "bytedance/seedance-2.0-mini", reference_image_urls: ["https://example.com/a.png"] });
-  assert.match(JSON.stringify(refs.structuredContent!.notes), /only on the account rail/);
+  // Reference media is account-rail only: on a wallet rail the quote refuses it, as the tool does.
+  assert.equal(refs.structuredContent!.would_run, false);
+  assert.match(String(refs.structuredContent!.refused_reason), /served only by the BlockRun account rail/);
 });
 
 test("invalid args name the field and return no estimate", async () => {

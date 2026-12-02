@@ -256,3 +256,25 @@ test("BLOCKRUN_BUDGET_LIMIT=unlimited or 0 blocks paid calls; unset or blank is 
   }
   assert.equal(budgetFromEnv("$2.50").limit, 2.5);
 });
+
+test("an x402 amount is read STRICTLY: digits only, the way the signer must see it", async () => {
+  const { parseAtomicUsdc, readableQuoteUsd, quoteCeilingAtomic, quoteToleranceCeiling } = await import("../src/utils/budget.js");
+  assert.equal(parseAtomicUsdc("5000000"), 5000000n);
+  assert.equal(parseAtomicUsdc(54500), 54500n);
+  assert.equal(parseAtomicUsdc("0"), 0n);
+  // BigInt() accepts every one of these, and Number() agrees with it on none
+  // or only some — the gap a ["5000000"] quote walked through.
+  for (const bad of [["5000000"], "5e6", "0x4c4b40", " 5000000", "5000000.0", "+5", "-5", 5.5, -1, Number.MAX_SAFE_INTEGER + 2, NaN, null, undefined, {}, true]) {
+    assert.equal(parseAtomicUsdc(bad), null, JSON.stringify(bad));
+    assert.equal(amountToUsd(bad), null, JSON.stringify(bad));
+    assert.throws(() => readableQuoteUsd(bad, "x"), /unreadable amount[\s\S]*no charge was made/, JSON.stringify(bad));
+  }
+  assert.equal(readableQuoteUsd("54500", "x"), 0.0545);
+  // The signer's ceiling is the tolerance in micro-units, rounded up so it
+  // never refuses a quote assertQuoteNearEstimate accepted.
+  for (const est of [0.0545, 0.1595, 0.012, 2.27296, 0.401]) {
+    const ceil = quoteCeilingAtomic(est);
+    assert.ok(Number(ceil) / 1e6 >= quoteToleranceCeiling(est) - 1e-9, `${est}`);
+    assert.ok(Number(ceil) / 1e6 - quoteToleranceCeiling(est) < 1e-6 + 1e-12, `${est}`);
+  }
+});

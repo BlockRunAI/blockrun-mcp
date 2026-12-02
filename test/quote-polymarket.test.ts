@@ -134,3 +134,32 @@ test("a dry-run fund and every trading action are free", async () => {
     assert.equal(q.structuredContent.estimate_usd, 0, action);
   }
 });
+
+test("fund's amount refusals: the quote refuses exactly what the handler refuses, dry run or not", async () => {
+  const prev = process.env.POLYMARKET_MAX_FUND_USD;
+  process.env.POLYMARKET_MAX_FUND_USD = "50";
+  try {
+    for (const args of [
+      { action: "fund", confirm: true },
+      { action: "fund", amount_usd: 1, confirm: true },
+      { action: "fund", amount_usd: 1 },
+      { action: "fund", amount_usd: 75, confirm: true },
+      { action: "fund", amount_usd: 2.0000001, confirm: true },
+    ]) {
+      confirmCalls.length = 0;
+      const q = await quote(args);
+      assert.equal(q.structuredContent.would_run, false, `${JSON.stringify(args)}: ${q.content[0].text}`);
+      const res = await callPolymarket(args);
+      assert.equal(res.isError, true, JSON.stringify(args));
+      assert.equal(confirmCalls.length, 0, `${JSON.stringify(args)}: refused before any gate`);
+      assert.equal(res.content[0].text, `Error: ${q.structuredContent.refused_reason}`, JSON.stringify(args));
+    }
+    // Inside the cap it is priced again.
+    const ok = await quote({ action: "fund", amount_usd: 20, confirm: true });
+    assert.equal(ok.structuredContent.estimate_usd, FUND_FEE_USD);
+  } finally {
+    if (prev === undefined) delete process.env.POLYMARKET_MAX_FUND_USD;
+    else process.env.POLYMARKET_MAX_FUND_USD = prev;
+  }
+  assert.equal(networkCalls, 0);
+});

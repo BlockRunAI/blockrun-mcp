@@ -89,6 +89,47 @@ async function bridgeAddressFor(vault: string): Promise<string> {
   return evm;
 }
 
+/**
+ * Everything fund checks about amount_usd before any RPC, bridge or signing
+ * work — the same answer for a dry run and a confirmed call. Pure; fundVault
+ * and blockrun_quote both call it.
+ */
+export function fundPreflight(amount_usd: number | undefined):
+  | { ok: false; reason: string }
+  | { ok: true; amountUsd: number; amountRaw: bigint } {
+  if (amount_usd === undefined || amount_usd <= 0) {
+    return { ok: false, reason: `Pass amount_usd — the USDC amount to move from your Base wallet into your Polymarket vault (e.g. amount_usd:5).` };
+  }
+  if (amount_usd < FUND_MIN_USD) {
+    return {
+      ok: false,
+      reason: `Minimum funding is $${FUND_MIN_USD} — the Polymarket bridge does not process smaller Base-USDC deposits ` +
+        `(a smaller amount would confirm on Base but never wrap to pUSD in your vault). Use amount_usd ≥ ${FUND_MIN_USD}.`,
+    };
+  }
+  // Optional per-call ceiling. fund signs an EIP-3009 authorization for the
+  // FULL amount outside the x402 budget ledger and outside the order caps
+  // (POLYMARKET_MAX_BET_USD gates executeTrade only). Default: no cap — this is
+  // the user's own Base USDC into a vault only the same key controls. Checked
+  // before any RPC/bridge call so the dry-run reports the refusal too.
+  const maxFund = getMaxFundUsd();
+  if (maxFund !== null && amount_usd > maxFund) {
+    return {
+      ok: false,
+      reason: `Refusing to fund $${amount_usd.toFixed(2)}: POLYMARKET_MAX_FUND_USD caps a single funding call at ` +
+        `$${maxFund.toFixed(2)}. Nothing moved. Fund in smaller calls, or raise/unset the cap if the operator intends it.`,
+    };
+  }
+  // Parsed once, here, so the figure we show is the figure we sign: a bare
+  // Math.floor(usd * 1e6) signed $2.009999 for "$2.01", and silently
+  // truncated over-precise input instead of refusing it.
+  const amountRaw = parseUsdAmount(amount_usd);
+  if (amountRaw === null) {
+    return { ok: false, reason: `amount_usd must be a positive USD amount with at most ${USDC_DECIMALS} decimal places. Nothing moved.` };
+  }
+  return { ok: true, amountUsd: amount_usd, amountRaw };
+}
+
 export async function fundVault(input: {
   amount_usd?: number;
   confirm?: boolean;
@@ -103,37 +144,10 @@ export async function fundVault(input: {
   budget?: BudgetState;
   agent_id?: string;
 }): Promise<ToolResult> {
-  if (input.amount_usd === undefined || input.amount_usd <= 0) {
-    return { text: `Pass amount_usd — the USDC amount to move from your Base wallet into your Polymarket vault (e.g. amount_usd:5).`, isError: true };
-  }
-  if (input.amount_usd < FUND_MIN_USD) {
-    return {
-      text: `Minimum funding is $${FUND_MIN_USD} — the Polymarket bridge does not process smaller Base-USDC deposits ` +
-        `(a smaller amount would confirm on Base but never wrap to pUSD in your vault). Use amount_usd ≥ ${FUND_MIN_USD}.`,
-      isError: true,
-    };
-  }
-  // Optional per-call ceiling. fund signs an EIP-3009 authorization for the
-  // FULL amount outside the x402 budget ledger and outside the order caps
-  // (POLYMARKET_MAX_BET_USD gates executeTrade only). Default: no cap — this is
-  // the user's own Base USDC into a vault only the same key controls. Checked
-  // before any RPC/bridge call so the dry-run reports the refusal too.
-  const maxFund = getMaxFundUsd();
-  if (maxFund !== null && input.amount_usd > maxFund) {
-    return {
-      text: `Refusing to fund $${input.amount_usd.toFixed(2)}: POLYMARKET_MAX_FUND_USD caps a single funding call at ` +
-        `$${maxFund.toFixed(2)}. Nothing moved. Fund in smaller calls, or raise/unset the cap if the operator intends it.`,
-      isError: true,
-    };
-  }
-  const amountUsd = input.amount_usd;
-  // Parsed once, here, so the figure we show is the figure we sign: a bare
-  // Math.floor(usd * 1e6) signed $2.009999 for "$2.01", and silently
-  // truncated over-precise input instead of refusing it.
-  const amountRaw = parseUsdAmount(amountUsd);
-  if (amountRaw === null) {
-    return { text: `amount_usd must be a positive USD amount with at most ${USDC_DECIMALS} decimal places. Nothing moved.`, isError: true };
-  }
+  // The checks that need no I/O, shared with blockrun_quote (fundPreflight).
+  const pre = fundPreflight(input.amount_usd);
+  if (!pre.ok) return { text: pre.reason, isError: true };
+  const { amountUsd, amountRaw } = pre;
 
   let vault: Hex;
   try {

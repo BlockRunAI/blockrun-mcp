@@ -13,7 +13,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, isPaymentRejectionError } from "../utils/errors.js";
@@ -288,6 +288,8 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           // a maybe.
           let solQuotedUsd: number | null = null;
           const r = await solanaPaidPost(path, body, SPEECH_TIMEOUT, {
+            // The signer's own ceiling, under the quote check below.
+            maxAmount: quoteCeilingAtomic(cost),
             onPaidRequest: () => paid.arm(solQuotedUsd),
             onPaidResponse: () => paid.settle(),
             onQuote: (quotedUsd, quoteDetails) => {
@@ -344,7 +346,11 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         const terms = evmPaymentTerms(paymentRequired, details, rail);
         // Prefer the exact 402-quoted price (handles sound-effect duration and any
         // server-side price change) over the local estimate for billing + display.
-        billedUsd = amountToUsd(details.amount) ?? cost;
+        // Read strictly, and refused unsigned when unreadable: a null used to
+        // pass for the estimate here and skip the cap below, while the signer
+        // read the amount on its own (a ["5000000"] array signed $5.00).
+        const quotedUsd = readableQuoteUsd(details.amount, `${model} speech`);
+        billedUsd = quotedUsd;
 
         // WHAT was quoted, before how much. 0.49.0 added this to video (both
         // rails) and image (Solana) and left the identical hand-rolled flows
@@ -357,8 +363,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           hint: `Retry on Solana (blockrun_wallet action:"chain" chain:"solana"), or report the quote.`,
         });
         // And the cap, against the REAL price rather than the estimate.
-        const quotedUsd = amountToUsd(details.amount);
-        if (quotedUsd !== null && quotedUsd > cost) {
+        if (quotedUsd > cost) {
           gate?.release();
           gate = reserveBudget(budget, agent_id, quotedUsd);
           if (!gate.allowed) throw new Error(`${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget. No charge was made.`);
@@ -377,6 +382,8 @@ Returns a hosted audio URL — download immediately if you need to keep the file
             // The SDK refuses a 402 whose asset is not USDC on this network.
             asset: details.asset,
             extra: details.extra,
+            // Second guard: the signer itself refuses past the tolerance.
+            maxAmount: quoteCeilingAtomic(cost),
           }
         );
 

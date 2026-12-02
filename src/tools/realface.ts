@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, recordActualSpend, reserveBudget } from "../utils/budget.js";
+import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, recordActualSpend, reserveBudget } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, isPaymentRejectionError } from "../utils/errors.js";
@@ -110,6 +110,9 @@ async function payAndPostJson(
       // nothing signed) never books and an answered 5xx is never a maybe.
       let solQuotedUsd: number | null = null;
       const r = await solanaPaidPost(path, JSON.parse(reqBody) as Record<string, unknown>, 90_000, {
+        // The signer's own ceiling, under the onQuote check (both callers
+        // reserve the flat enrolment fee).
+        maxAmount: quoteCeilingAtomic(ENROLLMENT_PRICE_USD),
         onPaidRequest: () => paid.arm(solQuotedUsd),
         onPaidResponse: () => paid.settle(),
         onQuote: (quotedUsd, quoteDetails) => {
@@ -161,7 +164,10 @@ async function payAndPostJson(
   // unsigned otherwise (utils/payment-terms.ts).
   const terms = evmPaymentTerms(paymentRequired, details, rail, 120);
 
-  onQuote?.(amountToUsd(details.amount), details.resource?.description);
+  // Read strictly, and refused unsigned when unreadable: a null used to skip
+  // the caller's check while the signer read the amount on its own terms.
+  const quotedUsd = readableQuoteUsd(details.amount, fallbackDescription);
+  onQuote?.(quotedUsd, details.resource?.description);
   const paymentPayload = await createPaymentPayload(
     privateKey,
     account.address,
@@ -175,6 +181,8 @@ async function payAndPostJson(
       // The SDK refuses a 402 whose asset is not USDC on this network.
       asset: details.asset,
       extra: details.extra,
+      // Second guard: the signer itself refuses past the tolerance.
+      maxAmount: quoteCeilingAtomic(ENROLLMENT_PRICE_USD),
     }
   );
 
@@ -187,10 +195,10 @@ async function payAndPostJson(
       "PAYMENT-SIGNATURE": paymentPayload,
     },
     body: reqBody,
-  }, 90_000), amountToUsd(details.amount));
+  }, 90_000), quotedUsd);
 
   const data = await resp.json().catch(() => ({})) as Record<string, any>;
-  return { status: resp.status, data, settledUsd: amountToUsd(details.amount) };
+  return { status: resp.status, data, settledUsd: quotedUsd };
 }
 
 export function registerRealfaceTool(server: McpServer, budget: BudgetState): void {

@@ -136,12 +136,13 @@ mock.module("../src/utils/ssrf.js", {
 // The quote every 402 carries, in micro-USDC, set per tool so it sits inside
 // the quote guard's tolerance — a refused quote would prove nothing about the
 // in-flight booking. `paymentsSigned` is the tripwire for "nothing signed".
-let quotedAmount = "0";
+let quotedAmount: unknown = "0";
 let paymentsSigned = 0;
 // Overrides for the 402's terms (network, lifetime, asset), and what the EVM
 // signer was actually handed: createPaymentPayload(key, from, to, amount, network, options).
 let termsOverride: Record<string, unknown> = {};
 let evmSigned: Array<{ network: unknown; options: Record<string, unknown> }> = [];
+let solanaSigned: Array<{ options: Record<string, unknown> }> = [];
 const BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 class FakePaymentError extends Error { constructor(m: string) { super(m); this.name = "PaymentError"; } }
 mock.module("@blockrun/llm", {
@@ -154,7 +155,11 @@ mock.module("@blockrun/llm", {
       evmSigned.push({ network: args[4], options: args[5] as Record<string, unknown> });
       return "0xpaymentpayloadmock";
     },
-    createSolanaPaymentPayload: async () => { paymentsSigned++; return "solana-payment-payload"; },
+    createSolanaPaymentPayload: async (...args: unknown[]) => {
+      paymentsSigned++;
+      solanaSigned.push({ options: args[5] as Record<string, unknown> });
+      return "solana-payment-payload";
+    },
     solanaKeyToBytes: async () => new Uint8Array(64),
     solanaPublicKey: async () => SOL_PUBKEY,
     parsePaymentRequired: () => ({}),
@@ -274,7 +279,7 @@ const ROWS: Array<{
 
 beforeEach(() => {
   script = []; fetchCalls = 0; paymentsSigned = 0; clockOffset = 0;
-  termsOverride = {}; evmSigned = []; evmChain = "base";
+  termsOverride = {}; evmSigned = []; solanaSigned = []; evmChain = "base";
   imageSdk = async () => ({ data: [{ url: "https://blockrun.ai/media/x.png" }] });
 });
 
@@ -721,3 +726,62 @@ for (const name of ["video", "music"] as const) {
     script = [];
   });
 }
+
+// ---------------------------------------------------------------------------
+// Cell: an amount this process cannot READ is never signed.
+//
+// The SDK's payload builders sign `BigInt(amount)`; the checks used to read it
+// with Number(). A JSON array ["5000000"] is NaN to one and 5000000n to the
+// other, so amountToUsd returned null, assertQuoteNearEstimate (which does not
+// judge null) and the budget re-reserve were skipped, and $5.00 was signed
+// against a $0.0545 speech estimate. "5e6" and "0x4c4b40" are the same gap
+// from the other side. Every manual-402 path must refuse all of them unsigned.
+// ---------------------------------------------------------------------------
+const UNREADABLE: unknown[] = [["5000000"], "5e6", "0x4c4b40", " 5000000", "5000000.0", { amount: "5000000" }, -5000000, 5.5];
+const QUOTED_BY_HAND_ON_EVM = ["video", "music", "speech", "realface"]; // Base image is SDK-signed (maxCostPerCall)
+for (const row of ROWS) {
+  for (const which of ["base", "arc", "solana"] as const) {
+    if (which !== "solana" && !QUOTED_BY_HAND_ON_EVM.includes(row.name)) continue;
+    test(`${row.name} on ${which}: an unreadable 402 amount is refused unsigned and books nothing`, async () => {
+      rail = which === "solana" ? "solana" : "base";
+      evmChain = which === "arc" ? "arc" : "base";
+      // A valid Arc quote in every other respect, so the amount is the only fault.
+      termsOverride = which === "arc" ? { network: "eip155:5042", asset: "0x3600000000000000000000000000000000000000" } : {};
+      for (const bad of UNREADABLE) {
+        quotedAmount = bad;
+        script = [resp402];
+        paymentsSigned = 0;
+        const { call, budget } = harness(row.register);
+        const res = await call(row.args);
+        const t = text(res);
+        assert.equal(paymentsSigned, 0, `${row.name}/${which}: signed a payment for amount ${JSON.stringify(bad)}: ${t}`);
+        assert.equal(res.isError, true, `${row.name}/${which} ${JSON.stringify(bad)}: ${t}`);
+        assert.match(t, /no charge was made/i, `${row.name}/${which} ${JSON.stringify(bad)}: ${t}`);
+        assert.equal(budget.spent, 0, `${row.name}/${which} ${JSON.stringify(bad)}: booked $${budget.spent}`);
+        assert.equal(script.length, 0, `${row.name}/${which}: unconsumed wire`);
+      }
+    });
+  }
+}
+
+test("every manual-402 signer is handed the tolerance ceiling as maxAmount (Base and Solana)", async () => {
+  const { quoteCeilingAtomic } = await import("../src/utils/budget.js");
+  const speech = ROWS.find((r) => r.name === "speech")!;
+  const clipOk = () => ({
+    status: 200, ok: true, headers: headers({ "x-payment-receipt": "0xtx" }),
+    json: async () => ({ model: "elevenlabs/flash-v2.5", data: [{ url: "https://blockrun.ai/media/s.mp3" }] }),
+  });
+  for (const r of ["base", "solana"] as const) {
+    rail = r;
+    quotedAmount = micro(speech.reserve);
+    script = [resp402, clipOk];
+    evmSigned = [];
+    solanaSigned = [];
+    const { call } = harness(speech.register);
+    const res = await call(speech.args);
+    assert.notEqual(res.isError, true, text(res));
+    const signed = r === "base" ? evmSigned : solanaSigned;
+    assert.equal(signed.length, 1, r);
+    assert.equal(signed[0].options.maxAmount, quoteCeilingAtomic(speech.reserve), r);
+  }
+});

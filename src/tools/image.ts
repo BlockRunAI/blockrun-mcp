@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
 import { PaymentError } from "@blockrun/llm";
-import { BudgetExceededError, assertQuoteNearEstimate, reReserveIfHigher, recordActualSpend, reserveBudget } from "../utils/budget.js";
+import { BudgetExceededError, assertQuoteNearEstimate, quoteCeilingAtomic, reReserveIfHigher, recordActualSpend, reserveBudget } from "../utils/budget.js";
 import { signingCeiling } from "../utils/signing-ceiling.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, isExplicitlyUncharged } from "../utils/errors.js";
@@ -637,6 +637,8 @@ Source images and masks accept a base64 data URI, an http(s) URL, or a local fil
             // budget, retrying the proof in between.
             let solQuotedUsd: number | null = null;
             const { data, paidUsd } = await solanaPaidAsyncPost(endpoint, body, {
+              // The signer's own ceiling, under the quote check below.
+              maxAmount: quoteCeilingAtomic(estimatedCost),
               pollBudgetMs: SOLANA_IMAGE_TIMEOUT_MS,
               submitTimeoutMs: SOLANA_IMAGE_SUBMIT_TIMEOUT_MS,
               what: action === "edit" ? "Image edit" : "Image generation",
