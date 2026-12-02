@@ -129,9 +129,11 @@ mock.module("../src/utils/solana-402.js", {
 // launchTopUp opens a browser for real; here it is scripted, and one test
 // makes it throw to force an escape out of the handler's own catch.
 let topUpThrows = false;
+let topUpRails: unknown[] = [];
 mock.module("../src/utils/onramp.js", {
   namedExports: {
-    launchTopUp: async () => {
+    launchTopUp: async (rail?: unknown) => {
+      topUpRails.push(rail);
       if (topUpThrows) throw new Error("onramp exploded");
       return { note: "Top up your wallet." };
     },
@@ -199,6 +201,7 @@ function reset() {
   quotedAmount = "400000";
   paymentsSigned = 0;
   topUpThrows = false;
+  topUpRails = [];
   setAccountRail(false);
 }
 
@@ -664,11 +667,13 @@ test("registry: eviction goes by finish order — a long job finishing after new
 
 test("registry: uncollected finished jobs go only past the hard ceiling, oldest finish first", async () => {
   const registry = new JobRegistry({ maxFinished: 1, hardMaxFinished: 3 });
-  const gone = new AbortController();
-  gone.abort(); // every call below was abandoned by its client: nothing is collected
   for (const n of [1, 2, 3, 4, 5]) {
+    // Each call is abandoned by its client after the paid phase began, so
+    // nothing is collected.
+    const gone = new AbortController();
     await registry.run("blockrun_music", 5, 900, async (job) => {
       job.begin({ model: `u${n}`, rail: "base", estimateUsd: 1 });
+      gone.abort();
       return { content: [{ type: "text", text: `done ${n}` }] };
     }, gone.signal);
   }
@@ -678,10 +683,11 @@ test("registry: uncollected finished jobs go only past the hard ceiling, oldest 
 
 test("a result returned on a request the client already abandoned is not marked collected", async () => {
   reset();
-  script = [resp402, videoSubmit, videoDone];
-  const h = makeHarness();
   const gone = new AbortController();
-  gone.abort(); // e.g. wait_seconds 900 against a client that gave up at 60s
+  // The client gives up while the job runs (e.g. wait_seconds 900 against a
+  // client that times out at 60s) — after the paid phase began.
+  script = [resp402, videoSubmit, () => { gone.abort(); return videoDone(); }];
+  const h = makeHarness();
   const res = await h.video({ prompt: "a cube", model: GROK, wait_seconds: 30 }, { signal: gone.signal });
   assert.equal(res.structuredContent.url, "https://blockrun.ai/media/vid_1.mp4");
   let list = await h.jobs({});
@@ -754,4 +760,65 @@ test("pending wording never promises a failed job is free while a paid request m
     assert.match(t, /A failed job is not charged unless a paid request was already in flight; the final result will say which\./, `${c.tool}/${c.rail}`);
     assert.doesNotMatch(t, /if the job fails, it is not charged/, `${c.tool}/${c.rail}`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// Review round 2
+// ---------------------------------------------------------------------------
+
+test("the out-of-funds branch hands the top-up the rail the job paid on, not the chain switched to since", async () => {
+  reset();
+  const quote = deferred<unknown>();
+  script = [() => quote.promise, () => ({ status: 402, ok: false, headers: headers(), json: async () => ({}) })];
+  const h = makeHarness();
+  const pending = await h.video({ prompt: "a cube", model: GROK, wait_seconds: 0 });
+  assertPending(pending, "blockrun_video");
+  chain = "solana"; // switched mid-job
+  quote.resolve(resp402());
+  const res = await h.jobs({ job_id: pending.structuredContent.job_id, wait_seconds: 30 });
+  assert.equal(res.isError, true);
+  assert.match(text(res), /out of funds/);
+  assert.deepEqual(topUpRails, ["base"]);
+  assert.equal(h.budget.spent, 0);
+
+  // Same for music.
+  reset();
+  quotedAmount = "157500";
+  const mq = deferred<unknown>();
+  script = [() => mq.promise, () => ({ status: 402, ok: false, headers: headers(), json: async () => ({}) })];
+  const hm = makeHarness();
+  const mp = await hm.music({ prompt: "lofi", wait_seconds: 0 });
+  chain = "solana";
+  mq.resolve(resp402());
+  await hm.jobs({ job_id: mp.structuredContent.job_id, wait_seconds: 30 });
+  assert.deepEqual(topUpRails, ["base"]);
+});
+
+test("a request cancelled before the paid phase starts registers nothing and signs or sends nothing", async () => {
+  // Cancelled during the confirm dialog (the client gave up while the user read it).
+  reset();
+  const ac = new AbortController();
+  const h = makeHarness({
+    caps: { elicitation: {} },
+    elicit: async () => { ac.abort(); return { action: "accept" }; },
+  });
+  const res = await h.video({ prompt: "a cube", model: GROK }, { signal: ac.signal });
+  assert.match(text(res), /cancelled before payment started/);
+  assert.equal(res.structuredContent, undefined, "not a pending answer");
+  assert.equal(fetchCalls, 0);
+  assert.equal(paymentsSigned, 0);
+  assert.equal(h.registry.list().length, 0);
+  assert.equal(h.budget.spent, 0, "the reservation was released");
+
+  // Already cancelled before the call was dispatched (music, Base).
+  reset();
+  const gone = new AbortController();
+  gone.abort();
+  const hm = makeHarness();
+  const mres = await hm.music({ prompt: "lofi" }, { signal: gone.signal });
+  assert.match(text(mres), /cancelled before payment started/);
+  assert.equal(fetchCalls, 0);
+  assert.equal(paymentsSigned, 0);
+  assert.equal(hm.registry.list().length, 0);
+  assert.equal(hm.budget.spent, 0);
 });

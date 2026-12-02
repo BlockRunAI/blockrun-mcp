@@ -123,20 +123,26 @@ export interface TopUpResult {
  * address/QR guidance. NEVER throws — a mint/open failure degrades to a
  * manual-funding note so it's safe to call from a tool's error path.
  */
-export async function launchTopUp(): Promise<TopUpResult> {
+/**
+ * `rail`: the rail the failed payment went out on, when the caller pinned it
+ * (a background media job can outlive a chain switch, utils/jobs.ts). The
+ * funding steps, and whether a Base onramp opens at all, follow THAT rail.
+ * Omitted: the live auth mode and chain, as before.
+ */
+export async function launchTopUp(rail?: "base" | "arc" | "solana" | "account"): Promise<TopUpResult> {
   // Account billing tops up with credit, not with USDC into an address. This is
   // reached from every paid tool's out-of-funds error path, so getting it wrong
   // would answer "your BlockRun account is out of credit" with a card-onramp
   // link for a wallet that does not exist — and provisioning one to mint the
   // link against would be worse still.
-  if (isApiKeyMode()) {
+  if (rail ? rail === "account" : isApiKeyMode()) {
     return {
       opened: false,
       note: `Your BlockRun account is out of credit. Top up at ${PORTAL_CREDITS_URL} (the key itself stays the same).`,
     };
   }
 
-  const chain = getChain();
+  const chain = rail && rail !== "account" ? rail : getChain();
   const { address } = await getWalletInfo();
   if (address === null) {
     return { opened: false, note: `No wallet on this machine. Run blockrun_wallet action:"setup" to provision one.` };

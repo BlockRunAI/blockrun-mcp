@@ -16,7 +16,7 @@ import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { isBlockedFetchHostResolved } from "../utils/ssrf.js";
-import { defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
+import { CANCELLED_BEFORE_PAYMENT, defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -767,7 +767,9 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // rail it never paid on. Nothing about what is signed changes.
         const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
         pin = pinned;
-        job.begin({ model: selectedModel, rail: pinned.rail, estimateUsd: estimatedCost });
+        // A client that cancelled during validation or the dialog gets no paid
+        // phase at all: nothing registered, signed or sent (finally releases).
+        if (!job.begin({ model: selectedModel, rail: pinned.rail, estimateUsd: estimatedCost })) return CANCELLED_BEFORE_PAYMENT;
 
         const body: Record<string, unknown> = { model: selectedModel, prompt };
         if (image_url) body.image_url = image_url;
@@ -1281,7 +1283,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    apiKeyAsyncPost itself ("out of credit"), so nothing to add.
         if (isPaymentRefusal(err)) {
           return {
-            content: [{ type: "text", text: `Video generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Video generation needs USDC — your wallet is out of funds. ${(await launchTopUp(pin?.rail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }

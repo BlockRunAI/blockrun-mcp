@@ -46,6 +46,11 @@ import type { AsyncJobProgress } from "./poll.js";
 export type JobRail = "base" | "arc" | "solana" | "account";
 export type JobTool = "blockrun_video" | "blockrun_music";
 
+/** What a media tool answers when its request was cancelled before the paid phase began. */
+export const CANCELLED_BEFORE_PAYMENT: CallToolResult = {
+  content: [{ type: "text", text: "The request was cancelled before payment started — nothing was signed, sent or charged, and no job was started." }],
+};
+
 /** How long a media tool call (and a blockrun_jobs read) waits by default before answering "pending". */
 export const DEFAULT_JOB_WAIT_SECONDS = 50;
 /** Ceiling for blockrun_jobs' wait: the longest job budget any media tool has (Solana video, 15 min). */
@@ -60,9 +65,11 @@ export interface JobControl {
   /**
    * The paid phase starts here: after validation, the budget gate and the
    * spend-confirm dialog. Registers the job, so a pending answer has a handle.
-   * Idempotent.
+   * Idempotent. Returns false — and registers nothing — when the request was
+   * already cancelled (its abort signal fired during validation or the
+   * dialog): the body must then return without signing or sending anything.
    */
-  begin(info: { model: string; rail: JobRail; estimateUsd: number }): void;
+  begin(info: { model: string; rail: JobRail; estimateUsd: number }): boolean;
   /** Gateway job id, last gateway status, whether the gateway billed at submit. */
   progress(progress: AsyncJobProgress): void;
   /** An amount the body has just booked against the budget ledger. */
@@ -315,7 +322,8 @@ export class JobRegistry {
 
     const control: JobControl = {
       begin: (info) => {
-        if (record) return;
+        if (record) return true;
+        if (signal?.aborted) return false;
         record = {
           id: this.newId(),
           tool,
@@ -330,6 +338,7 @@ export class JobRegistry {
         };
         this.jobs.set(record.id, record);
         markBegun();
+        return true;
       },
       progress: (p) => {
         if (!record) return;

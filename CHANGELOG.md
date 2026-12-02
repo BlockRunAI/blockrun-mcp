@@ -42,7 +42,11 @@ a second time.
   mode are pinned when the paid phase starts. A `blockrun_wallet
   action:"chain"` switch while a job runs no longer sends a Base job's
   payment-signed polls to the Solana gateway (the job could never have been
-  collected), and its outcome is worded for the rail it paid on.
+  collected), and its outcome — including the out-of-funds top-up steps —
+  is worded for the rail it paid on.
+- **A call cancelled before payment starts does nothing.** If the client
+  cancels during validation or the confirm dialog, the tool returns without
+  registering a job, signing or sending anything.
 - `blockrun_jobs` ships in the `full` and `media` profiles, wherever video or
   music is registered. That makes 20 tools.
 

@@ -15,7 +15,7 @@ import { getApiBase, getChain, getOrCreateWalletKey, resolveGatewayUrl } from ".
 import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
-import { defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
+import { CANCELLED_BEFORE_PAYMENT, defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -207,7 +207,9 @@ Returns a permanent BlockRun-hosted URL.`,
         // rail it never paid on. Nothing about what is signed changes.
         const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
         pin = pinned;
-        job.begin({ model, rail: pinned.rail, estimateUsd: MUSIC_COST });
+        // A client that cancelled during validation or the dialog gets no paid
+        // phase at all: nothing registered, signed or sent (finally releases).
+        if (!job.begin({ model, rail: pinned.rail, estimateUsd: MUSIC_COST })) return CANCELLED_BEFORE_PAYMENT;
 
         const body: Record<string, unknown> = { model, prompt, instrumental };
         if (lyrics?.trim()) body.lyrics = lyrics.trim();
@@ -555,7 +557,7 @@ Returns a permanent BlockRun-hosted URL.`,
         //    never reached there (the helper throws no PaymentError).
         if (err instanceof Error && err.name === "PaymentError") {
           return {
-            content: [{ type: "text", text: `Music generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Music generation needs USDC — your wallet is out of funds. ${(await launchTopUp(pin?.rail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }
