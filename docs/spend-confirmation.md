@@ -36,8 +36,12 @@ With confirmation on, a paid tool call goes:
    practice, this client session.
 
 Free calls never prompt: `blockrun_chat mode:"free"`, crypto/FX/commodity `blockrun_price`,
-`blockrun_dex`, `blockrun_models`, `blockrun_wallet`, and the free `blockrun_phone` and
-`blockrun_realface` actions.
+`blockrun_dex`, `blockrun_models`, `blockrun_wallet`, `blockrun_quote`, and the free
+`blockrun_phone` and `blockrun_realface` actions.
+
+To see the figure before the dialog does, call `blockrun_quote` with the tool and the exact
+args: its `estimate_usd` is the amount the dialog would show, computed by the same function
+the tool's handler reserves with, and quoting reserves, signs and sends nothing.
 
 `blockrun_polymarket` is behind this gate too since 0.51.0: `buy`, `sell`, `fund` and
 `withdraw` ask at the same dialog with the real notional, right before they sign.

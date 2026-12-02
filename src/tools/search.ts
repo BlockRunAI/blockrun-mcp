@@ -12,8 +12,9 @@ import { reserveBudget, recordSpending, recordActualSpend } from "../utils/budge
 import { signingCeiling } from "../utils/signing-ceiling.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { asStructuredContent, coerceBody } from "../utils/body.js";
-import { buildClient, getChain } from "../utils/wallet.js";
-import { isApiKeyMode } from "../utils/auth.js";
+import { buildClient } from "../utils/wallet.js";
+import { activeRail } from "../utils/rail.js";
+import type { Preflight } from "../utils/preflight.js";
 import { ledgerFallback, rawPost, type RawClient } from "../utils/raw-call.js";
 import { formatError } from "../utils/errors.js";
 import { withTxFee } from "../utils/tx-fee.js";
@@ -85,6 +86,28 @@ export function unsupportedSearchSource(body: unknown): string | null {
     `Retry with sources: ["web","news"] or omit it. No payment was made.`;
 }
 
+/**
+ * Everything blockrun_search does before its budget gate, as a pure function
+ * of its arguments and the rail: the body as it will be sent, the refusals it
+ * answers unpaid, and the reserve. The handler and blockrun_quote share it.
+ */
+export function searchPreflight(
+  args: { path?: string; body?: unknown },
+  rail: string,
+): Preflight<{ cleanPath: string; body: unknown }> {
+  const body = coerceBody(args.body);
+  const path = args.path ?? "";
+  const cleanPath = path.replace(/^\/+/, "").replace(/^v1\/search\/?/, "");
+  if (hasPathTraversal(cleanPath)) return { ok: false, reason: `Invalid path '${path}'.` };
+  // Before the reserve and the confirm dialog: a source the gateway no
+  // longer serves would 400 unpaid anyway, but as an opaque "Invalid
+  // request body" — name the field and the live values instead.
+  const badSource = unsupportedSearchSource(body);
+  if (badSource) return { ok: false, reason: badSource };
+  // The rail decides the price: Arc still bills per source (above).
+  return { ok: true, usd: estimateSearchCost(body, rail), cleanPath, body };
+}
+
 export function registerSearchTool(server: McpServer, budget: BudgetState): void {
   server.registerTool(
     "blockrun_search",
@@ -109,20 +132,12 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
       // line before rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        body = coerceBody(body);
-        const cleanPath = (path ?? "").replace(/^\/+/, "").replace(/^v1\/search\/?/, "");
-        if (hasPathTraversal(cleanPath)) {
-          return { content: [{ type: "text", text: formatError(`Invalid path '${path}'.`) }], isError: true };
+        const pre = searchPreflight({ path, body }, activeRail());
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-        // Before the reserve and the confirm dialog: a source the gateway no
-        // longer serves would 400 unpaid anyway, but as an opaque "Invalid
-        // request body" — name the field and the live values instead.
-        const badSource = unsupportedSearchSource(body);
-        if (badSource) {
-          return { content: [{ type: "text", text: formatError(badSource) }], isError: true };
-        }
-        // The rail decides the price: Arc still bills per source (above).
-        const estimatedCost = estimateSearchCost(body, isApiKeyMode() ? "account" : getChain());
+        const { cleanPath, usd: estimatedCost } = pre;
+        body = pre.body;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {

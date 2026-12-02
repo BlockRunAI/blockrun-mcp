@@ -18,6 +18,7 @@ import { formatError } from "../utils/errors.js";
 import { pathToolFailure } from "../utils/path-tool-catch.js";
 import { hasPathTraversal, normalizeClassifyPath } from "../utils/path-safety.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 
 
 export function estimateExaCost(path: string, body: unknown): number {
@@ -37,6 +38,14 @@ export function estimateExaCost(path: string, body: unknown): number {
   }
   // Verified live: exa/search charged $0.0120 against a $0.010 base.
   return withTxFee(0.01);
+}
+
+/** Everything blockrun_exa does before its budget gate (see utils/preflight.ts). */
+export function exaPreflight(args: { path: string; body?: unknown }): Preflight<{ cleanPath: string; body: unknown }> {
+  const body = coerceBody(args.body);
+  const cleanPath = args.path.replace(/^\/+/, "").replace(/^v1\/exa\//, "");
+  if (hasPathTraversal(cleanPath)) return { ok: false, reason: `Invalid path '${args.path}'.` };
+  return { ok: true, usd: estimateExaCost(args.path, body), cleanPath, body };
 }
 
 export function registerExaTool(server: McpServer, budget: BudgetState): void {
@@ -67,12 +76,12 @@ Full request/response shapes + worked research workflows in the \`exa-research\`
       // line before rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        body = coerceBody(body);
-        const cleanPath = path.replace(/^\/+/, "").replace(/^v1\/exa\//, "");
-        if (hasPathTraversal(cleanPath)) {
-          return { content: [{ type: "text", text: formatError(`Invalid path '${path}'.`) }], isError: true };
+        const pre = exaPreflight({ path, body });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-        const estimatedCost = estimateExaCost(path, body);
+        const { cleanPath, usd: estimatedCost } = pre;
+        body = pre.body;
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {
           return {

@@ -22,10 +22,10 @@ function collect(argv: string[]): { annotations: Map<string, Annotation>; profil
   return { annotations, profile: result.profile };
 }
 
-test("trading profile exposes eight annotated tools and no media surface", () => {
+test("trading profile exposes nine annotated tools and no media surface", () => {
   const { annotations, profile } = collect(["--profile", "trading"]);
   assert.equal(profile, "trading");
-  assert.equal(annotations.size, 8);
+  assert.equal(annotations.size, 9);
   assert.equal(annotations.has("blockrun_image"), false);
   assert.equal(annotations.has("blockrun_video"), false);
 
@@ -94,4 +94,14 @@ test("generative tools are writes but not destructive", () => {
     assert.equal(a?.readOnlyHint, false, `${name} creates something`);
     assert.equal(a?.destructiveHint, false, `${name} destroys nothing`);
   }
+});
+
+test("blockrun_quote is a read: it reserves, signs and sends nothing", () => {
+  // Open-world only because it reads the wallet's USDC balance over RPC.
+  const { annotations } = collect([]);
+  assert.deepEqual(annotations.get("blockrun_quote"), {
+    readOnlyHint: true,
+    openWorldHint: true,
+    destructiveHint: false,
+  });
 });

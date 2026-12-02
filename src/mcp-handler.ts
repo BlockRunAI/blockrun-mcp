@@ -29,6 +29,8 @@ import { JobRegistry } from "./utils/jobs.js";
 import { resolveTools, type ToolName } from "./profiles.js";
 import { registerAppResources } from "./apps.js";
 import { stripJsonSchemaDialect } from "./utils/strip-schema-dialect.js";
+import { captureToolSchemas } from "./utils/tool-schemas.js";
+import { registerQuoteTool } from "./tools/quote.js";
 
 /**
  * Initialize the MCP server. The active tool `profile` (resolved from
@@ -45,6 +47,9 @@ export function initializeMcpServer(
   // Must run before any tool is registered — that is when the SDK lazily
   // installs the tools/list handler this wraps.
   stripJsonSchemaDialect(server);
+  // Also before any tool registers: blockrun_quote validates a call's args
+  // with the input shape that tool was registered with (utils/tool-schemas.ts).
+  captureToolSchemas(server);
 
   // Default global spend cap from BLOCKRUN_BUDGET_LIMIT (USD). Without it the
   // ledger starts unlimited; the cap is in-memory and resets when the (npx-spawned)
@@ -100,6 +105,9 @@ export function initializeMcpServer(
     // How a "pending" video/music answer is collected, so it goes wherever
     // either of them does — and nowhere else, where it could only list nothing.
     jobs: () => registerJobsTool(server, jobs),
+    // Read-only: checkBudget, never reserveBudget. Prices only the tools this
+    // profile registers — a tool it leaves out cannot be called either.
+    quote: () => registerQuoteTool(server, budget),
   };
   if (tools.has("video") || tools.has("music")) tools.add("jobs");
   else tools.delete("jobs");

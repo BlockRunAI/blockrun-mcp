@@ -102,6 +102,47 @@ export function checkBudget(
   return { allowed: true };
 }
 
+/** One ledger's state as checkBudget sees it. `remaining` is null when uncapped. */
+export type LedgerHeadroom = {
+  limit: number | null;
+  /** Booked spend plus every in-flight reservation (reserveBudget adds to `spent`). */
+  spent: number;
+  /** Signing headroom held above in-flight estimates (see maxCostPerCallFor). */
+  held: number;
+  remaining: number | null;
+};
+
+/**
+ * What the global ledger and `agentId`'s delegated cap have left, READ-ONLY:
+ * the same `limit - spent - held` checkBudget compares a next call against.
+ * For blockrun_quote, which must report it without reserving anything.
+ * `agent` is null when the id has no delegated cap (its spend is then
+ * bounded by the global ledger alone, as checkBudget treats it).
+ */
+export function budgetHeadroom(
+  budget: BudgetState,
+  agentId?: string,
+): { session: LedgerHeadroom; agent: (LedgerHeadroom & { id: string }) | null; invalidLimitEnv?: string } {
+  const held = heldOf(budget);
+  const session: LedgerHeadroom = {
+    limit: budget.limit,
+    spent: budget.spent,
+    held,
+    remaining: budget.limit === null ? null : Math.max(0, budget.limit - budget.spent - held),
+  };
+  const entry = agentId ? budget.agents.get(agentId) : undefined;
+  const agent = entry && agentId
+    ? {
+        id: agentId,
+        limit: entry.limit,
+        spent: entry.spent,
+        held: heldOf(entry),
+        remaining: Math.max(0, entry.limit - entry.spent - heldOf(entry)),
+      }
+    : null;
+  return { session, agent, ...(budget.invalidLimitEnv !== undefined ? { invalidLimitEnv: budget.invalidLimitEnv } : {}) };
+}
+
 /**
  * Atomically gate AND reserve a call's estimated cost so concurrent in-flight
  * calls can't each pass a stale `spent` and collectively blow past the cap
@@ -361,18 +402,76 @@ export function recordSpending(budget: BudgetState, cost: number, agentId?: stri
 }
 
 /**
+ * An x402 `amount` as atomic USDC (6 decimals on Base, Solana and Arc), or
+ * null when it is not one. STRICT on purpose: a string of decimal digits and
+ * nothing else. x402 sends amounts as strings, and @blockrun/llm's signers
+ * refuse any non-string too; one rule everywhere means a numeric or otherwise
+ * malformed amount is refused here, in this server's words ("no charge was
+ * made"), instead of reaching the SDK and coming back as a PaymentError that
+ * a tool's funding-error branch would dress up as "top up your wallet".
+ *
+ * The amount is what gets SIGNED, and the SDK's payload builders do
+ * `BigInt(amount)` — far more permissive than the Number() the checks used to
+ * read it with. A JSON array `["5000000"]` was NaN to one and 5000000n to the
+ * other, so the old reader returned null and every caller skipped its quote
+ * check and its budget re-reserve: a $5.00 payment was signed against a
+ * $0.0545 estimate and a $0.10 cap, and booked at the estimate. "5e6" and
+ * "0x4c4b40" disagreed between the two the other way.
+ */
+export function parseAtomicUsdc(amount: unknown): bigint | null {
+  return typeof amount === "string" && /^[0-9]+$/.test(amount) ? BigInt(amount) : null;
+}
+
+/**
  * Convert an x402 `details.amount` (atomic USDC base units — USDC has 6 decimals
  * on both Base and Solana) to a USD figure. Returns null when the amount is
- * missing or unparseable so callers fall back to their pre-call estimate instead
- * of silently recording $0 for a call that actually settled on-chain.
+ * missing, zero, or not a strict atomic amount (see parseAtomicUsdc) so callers
+ * fall back to their pre-call estimate instead of silently recording $0 for a
+ * call that actually settled on-chain — and so a paid path can refuse to sign
+ * an amount it could not read (readableQuoteUsd).
  */
 export function amountToUsd(amount: unknown): number | null {
-  const n =
-    typeof amount === "string" ? Number(amount)
-    : typeof amount === "number" ? amount
-    : NaN;
-  if (!Number.isFinite(n) || n <= 0) return null;
-  return n / 1_000_000;
+  const atomic = parseAtomicUsdc(amount);
+  if (atomic === null || atomic <= 0n) return null;
+  return Number(atomic) / 1_000_000;
+}
+
+/**
+ * The quoted USD of a 402 a paid path is about to SIGN, or a throw (an
+ * unreadable amount, or a $0 quote for a paid call). Every
+ * manual-402 path calls this before any other check on the quote: an amount it
+ * cannot read is refused unsigned, never waved past assertQuoteNearEstimate
+ * (which does not judge null) and the budget re-reserve. The message carries
+ * "no charge was made" so formatError does not add funding advice.
+ */
+export function readableQuoteUsd(amount: unknown, what: string): number {
+  const atomic = parseAtomicUsdc(amount);
+  if (atomic === null) {
+    throw new Error(
+      `The gateway's 402 quote for ${what} carried an unreadable amount (${JSON.stringify(amount)}). ` +
+        `Refusing to sign a payment for an amount that could not be validated — no charge was made. ` +
+        `This is a gateway fault; retry, and report it if it persists.`,
+    );
+  }
+  if (atomic === 0n) {
+    // Readable, and wrong: every route this is called on is paid, so a $0
+    // quote is a gateway fault or a substituted route — not a free call.
+    throw new Error(
+      `The gateway quoted $0 (${JSON.stringify(amount)}) for ${what} — a $0 quote for a paid call. ` +
+        `Refusing to sign it — no charge was made. This is a gateway fault; retry, and report it if it persists.`,
+    );
+  }
+  return Number(atomic) / 1_000_000;
+}
+
+/**
+ * The tolerance ceiling for `estimateUsd` in atomic USDC, for the SDK payload
+ * builders' `maxAmount`: a second, independent guard under the check above, so
+ * the signer itself refuses an amount past what assertQuoteNearEstimate allows.
+ * Rounded UP to the micro-unit so it never refuses a quote the check passed.
+ */
+export function quoteCeilingAtomic(estimateUsd: number): bigint {
+  return BigInt(Math.ceil(quoteToleranceCeiling(estimateUsd) * 1e6 - 1e-6));
 }
 
 /**

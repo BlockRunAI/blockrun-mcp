@@ -2,7 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, recordActualSpend, reserveBudget } from "../utils/budget.js";
+import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, recordActualSpend, reserveBudget } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, isPaymentRejectionError } from "../utils/errors.js";
@@ -11,6 +11,7 @@ import { sendPaid, settleGiveUp, trackPaidRequest, type PaidRequest } from "../u
 import { parseCostHeader } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 import { getApiBase, getChain, getOrCreateWalletKey, resolveSolanaKey } from "../utils/wallet.js";
 import { PORTAL_CREDITS_URL, apiAuthHeaders, isApiKeyMode, requireWalletMode } from "../utils/auth.js";
 import { generateUrlQrPng, openQrInViewer } from "../utils/qr.js";
@@ -26,7 +27,28 @@ import {
 // Source: blockrun/src/app/api/v1/realface/enroll/route.ts (ENROLLMENT_PRICE_USD).
 // withTxFee: missed by the sweep. The gateway charges base + $0.002, so a $0.01
 // enrolment settles $0.012 — reserving the base was 20% short.
-const ENROLLMENT_PRICE_USD = withTxFee(0.01);
+export const ENROLLMENT_PRICE_USD = withTxFee(0.01);
+
+/**
+ * Everything blockrun_realface does before its budget gate for a PAID action
+ * (portrait, enroll; see utils/preflight.ts). init, status and list are free
+ * and never reach it.
+ */
+export function realfacePreflight(args: {
+  action: "portrait" | "enroll";
+  name?: string;
+  group_id?: string;
+  image_url?: string;
+}): Preflight {
+  if (args.action === "portrait") {
+    if (!args.name || !args.image_url) {
+      return { ok: false, reason: "portrait requires name and image_url (public HTTPS URL of an AI-generated character image)." };
+    }
+  } else if (!args.name || !args.image_url || !args.group_id) {
+    return { ok: false, reason: "enroll requires name, image_url, and group_id (from init, after the group is active)." };
+  }
+  return { ok: true, usd: ENROLLMENT_PRICE_USD };
+}
 
 // Paid POST across all three rails. `path` is ROOTED (e.g. "/v1/portrait/enroll")
 // because each rail mounts /v1 under a different base.
@@ -88,6 +110,9 @@ async function payAndPostJson(
       // nothing signed) never books and an answered 5xx is never a maybe.
       let solQuotedUsd: number | null = null;
       const r = await solanaPaidPost(path, JSON.parse(reqBody) as Record<string, unknown>, 90_000, {
+        // The signer's own ceiling, under the onQuote check (both callers
+        // reserve the flat enrolment fee).
+        maxAmount: quoteCeilingAtomic(ENROLLMENT_PRICE_USD),
         onPaidRequest: () => paid.arm(solQuotedUsd),
         onPaidResponse: () => paid.settle(),
         onQuote: (quotedUsd, quoteDetails) => {
@@ -139,7 +164,10 @@ async function payAndPostJson(
   // unsigned otherwise (utils/payment-terms.ts).
   const terms = evmPaymentTerms(paymentRequired, details, rail, 120);
 
-  onQuote?.(amountToUsd(details.amount), details.resource?.description);
+  // Read strictly, and refused unsigned when unreadable: a null used to skip
+  // the caller's check while the signer read the amount on its own terms.
+  const quotedUsd = readableQuoteUsd(details.amount, fallbackDescription);
+  onQuote?.(quotedUsd, details.resource?.description);
   const paymentPayload = await createPaymentPayload(
     privateKey,
     account.address,
@@ -153,6 +181,8 @@ async function payAndPostJson(
       // The SDK refuses a 402 whose asset is not USDC on this network.
       asset: details.asset,
       extra: details.extra,
+      // Second guard: the signer itself refuses past the tolerance.
+      maxAmount: quoteCeilingAtomic(ENROLLMENT_PRICE_USD),
     }
   );
 
@@ -165,10 +195,10 @@ async function payAndPostJson(
       "PAYMENT-SIGNATURE": paymentPayload,
     },
     body: reqBody,
-  }, 90_000), amountToUsd(details.amount));
+  }, 90_000), quotedUsd);
 
   const data = await resp.json().catch(() => ({})) as Record<string, any>;
-  return { status: resp.status, data, settledUsd: amountToUsd(details.amount) };
+  return { status: resp.status, data, settledUsd: quotedUsd };
 }
 
 export function registerRealfaceTool(server: McpServer, budget: BudgetState): void {
@@ -406,11 +436,12 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
           // No chain guard: sol.blockrun.ai serves /v1/portrait/enroll (probed
           // 2026-09-05 — 400 on a missing `name`, so the route is live), and
           // payAndPostJson pays on whichever rail is active.
-          if (!name || !image_url) {
-            return { content: [{ type: "text", text: formatError("portrait requires name and image_url (public HTTPS URL of an AI-generated character image).") }], isError: true };
+          const pre = realfacePreflight({ action, name, image_url });
+          if (!pre.ok) {
+            return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
           }
 
-          gate = reserveBudget(budget, agent_id, ENROLLMENT_PRICE_USD);
+          gate = reserveBudget(budget, agent_id, pre.usd);
           if (!gate.allowed) {
             return { content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }], isError: true };
           }
@@ -490,11 +521,12 @@ Privacy: BlockRun does not store face/liveness data — only the asset id, name,
           // No chain guard: sol.blockrun.ai serves /v1/realface/enroll (probed
           // 2026-09-05 — 400 on a missing `name`), and payAndPostJson pays on
           // whichever rail is active.
-          if (!name || !image_url || !group_id) {
-            return { content: [{ type: "text", text: formatError("enroll requires name, image_url, and group_id (from init, after the group is active).") }], isError: true };
+          const pre = realfacePreflight({ action, name, image_url, group_id });
+          if (!pre.ok) {
+            return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
           }
 
-          gate = reserveBudget(budget, agent_id, ENROLLMENT_PRICE_USD);
+          gate = reserveBudget(budget, agent_id, pre.usd);
           if (!gate.allowed) {
             return { content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget.` }], isError: true };
           }

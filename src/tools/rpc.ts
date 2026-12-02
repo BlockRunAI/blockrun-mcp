@@ -21,9 +21,42 @@ import { formatError } from "../utils/errors.js";
 import { pathToolFailure } from "../utils/path-tool-catch.js";
 import { isValidNetworkSlug } from "../utils/path-safety.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 
 
 export const RPC_PRICE_USD = 0.002;
+
+/** Everything blockrun_rpc does before its budget gate (see utils/preflight.ts). */
+export function rpcPreflight(args: {
+  network: string;
+  method?: string;
+  params?: unknown;
+  body?: unknown;
+}): Preflight<{ body: unknown; cleanNetwork: string }> {
+  let body = coerceBody(args.body);
+  if (body === undefined) {
+    if (!args.method) {
+      return { ok: false, reason: "Provide either 'method' (with optional 'params') or a full JSON-RPC 'body'." };
+    }
+    body = { jsonrpc: "2.0", id: 1, method: args.method, params: args.params ?? [] };
+  }
+
+  const batchCount = Array.isArray(body) ? Math.max(body.length, 1) : 1;
+  // The gateway prices a batch per element, then adds ONE flat $0.002
+  // transaction fee to the whole request — so the fee wraps the product, it
+  // is not charged per element. Verified live: a single rpc call charged
+  // $0.004 against a $0.002 base, i.e. 2x what the old reserve covered.
+  const usd = withTxFee(RPC_PRICE_USD * batchCount);
+
+  const cleanNetwork = args.network.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+  // A chain slug never contains '/', '.', or '..'. Reject anything else so
+  // a `network` like "../chat/completions" can't normalize past /v1/rpc/
+  // and re-route a cheap RPC call onto an expensive paid endpoint.
+  if (!isValidNetworkSlug(cleanNetwork)) {
+    return { ok: false, reason: `Invalid network '${args.network}'. Use a chain slug like 'ethereum', 'base', or 'solana'.` };
+  }
+  return { ok: true, usd, body, cleanNetwork };
+}
 
 export function registerRpcTool(server: McpServer, budget: BudgetState): void {
   server.registerTool(
@@ -57,34 +90,12 @@ Prefer blockrun_price (free quotes) or blockrun_dex (free DEX data) when they co
       // line before rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        body = coerceBody(body);
-        if (body === undefined) {
-          if (!method) {
-            return {
-              content: [{ type: "text", text: formatError("Provide either 'method' (with optional 'params') or a full JSON-RPC 'body'.") }],
-              isError: true,
-            };
-          }
-          body = { jsonrpc: "2.0", id: 1, method, params: params ?? [] };
+        const pre = rpcPreflight({ network, method, params, body });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
-
-        const batchCount = Array.isArray(body) ? Math.max(body.length, 1) : 1;
-        // The gateway prices a batch per element, then adds ONE flat $0.002
-        // transaction fee to the whole request — so the fee wraps the product, it
-        // is not charged per element. Verified live: a single rpc call charged
-        // $0.004 against a $0.002 base, i.e. 2x what the old reserve covered.
-        const estimatedCost = withTxFee(RPC_PRICE_USD * batchCount);
-
-        const cleanNetwork = network.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
-        // A chain slug never contains '/', '.', or '..'. Reject anything else so
-        // a `network` like "../chat/completions" can't normalize past /v1/rpc/
-        // and re-route a cheap RPC call onto an expensive paid endpoint.
-        if (!isValidNetworkSlug(cleanNetwork)) {
-          return {
-            content: [{ type: "text", text: formatError(`Invalid network '${network}'. Use a chain slug like 'ethereum', 'base', or 'solana'.`) }],
-            isError: true,
-          };
-        }
+        const { cleanNetwork, usd: estimatedCost } = pre;
+        body = pre.body;
 
         const gate = reserveBudget(budget, agent_id, estimatedCost);
         if (!gate.allowed) {

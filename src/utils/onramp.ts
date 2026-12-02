@@ -94,6 +94,8 @@ export async function mintOnrampUrl(address: string): Promise<string> {
       maxTimeoutSeconds: terms.maxTimeoutSeconds,
       asset: details.asset,
       extra: details.extra,
+      // The signer refuses anything above $0 too, independently of the check above.
+      maxAmount: 0n,
     }
   );
 

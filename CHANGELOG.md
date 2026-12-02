@@ -49,6 +49,93 @@ a second time.
   registering a job, signing or sending anything.
 - `blockrun_jobs` ships in the `full` and `media` profiles, wherever video or
   music is registered. That makes 20 tools.
+### Added — `blockrun_quote`: what a call would cost, before it is made
+
+An agent can now ask "what would this call cost, and can I afford it?" for
+free. `blockrun_quote` takes `tool` (e.g. `"video"`, `"chat"`, `"music"`) and
+the exact `args` it would pass, plus an optional `agent_id`, and returns:
+
+- **`estimate_usd`** — exactly what that tool's handler would reserve at its
+  budget gate for those args, the figure the `BLOCKRUN_CONFIRM_SPEND` dialog
+  shows. $0 for free calls.
+- **`max_usd`** — on the wallet rails (Base, Solana, Arc), the most the call
+  can sign: 1.5x the estimate, or the estimate plus $0.02, whichever is
+  larger. Every paid wallet path refuses a 402 above it unsigned. When the
+  remaining budget is lower, `max_usd_within_budget` says so. On the account
+  rail it is `null`: there is no x402 there, and the call is billed at exact
+  usage.
+- **`budget`** — whether the estimate fits the session cap and the agent's
+  delegated cap right now, what each has left, and the refusal reason if it
+  does not. A read-only check: the ledger is not touched.
+- The active rail and chain, the wallet's USDC balance (read with a 3s
+  timeout, never blocking the quote, and without creating a wallet), and a
+  short per-tool billing note: video on the wallet rails and music on
+  Base/Arc settle only on a delivered result, Solana music and the account
+  rail bill when the job is accepted, chat reserves the worst case and usually
+  settles lower, a modal `timeout` is billed upfront in full.
+
+It never reserves budget, signs, opens the spend dialog or sends anything to
+a paid route. Free tools and actions answer with why they are free;
+`blockrun_polymarket` quotes only its $0.01 fund fee (orders spend your own
+pUSD, not BlockRun's budget).
+
+**Parity is structural, not restated.** `args` are validated with the target
+tool's own registered input schema by the MCP SDK's own parser, so defaults
+and field errors match a real call. Each paid tool's pre-gate logic (its
+unpaid refusals and its reserve) moved into an exported preflight that its
+handler now calls, and the quote calls the same function:
+`chatReserveUsd`, `imagePreflight`, `speechPreflight`, `realfacePreflight`,
+`searchPreflight` (rail-aware: Arc still bills per source), `exaPreflight`,
+`marketsPreflight`, `pricePreflight`, `defiPreflight`, `rpcPreflight`,
+`phonePreflight`, `modalPreflight` and `videoPreflight` (retired models,
+rail-only reference media, RealFace / first-and-last-frame / reference
+combinations, per-model resolution sets and duration windows, then the
+estimate; only the DNS-based URL check stays in the handler). Music quotes
+the `MUSIC_COST` its handler reserves, and the Polymarket fund fee shares
+`fundPreflight`'s amount checks. `test/quote-parity.test.ts` drives every
+paid tool's real handler on Base, Solana, Arc and the account rail, reads what
+it reserved off the ledger at the spend dialog, and holds the quote to it,
+refusals included.
+
+The balance line distinguishes a wallet that could not be READ (a locked or
+ACL-denied keychain) from one that does not exist, and never suggests
+creating a new wallet for the former.
+
+`blockrun_quote` is in every profile, so the server now ships 21 tools. It
+quotes `blockrun_jobs` as free: collecting or listing a job reads local
+state and never polls, signs or books.
+
+### Fixed — a 402 amount this server cannot read is never signed
+
+The checks on a manual-402 quote read the amount with `Number()`, and the
+SDK's signers read it with `BigInt()`. A JSON array `["5000000"]` is NaN to
+the first and 5000000n to the second. `amountToUsd` returned null, which
+`assertQuoteNearEstimate` does not judge and the budget re-reserve skips, so
+the amount was signed unchecked. `blockrun_speech` signed $5.00 against a
+$0.0545 estimate and a $0.10 cap, and booked $0.0545. The same gap was open
+on Base/Arc music, speech and realface, and on Solana speech and realface
+(`solanaPaidPost`).
+
+- **One strict reader.** `parseAtomicUsdc` accepts only a string of decimal
+  digits. x402 sends amounts as strings, and the SDK's signers will refuse
+  anything else too, so a numeric amount is now refused here, in this
+  server's words, rather than by the SDK as a `PaymentError` that a tool
+  would word as "fund your wallet". `amountToUsd` and the Solana challenge
+  parser use it.
+- **Every manual-402 path reads the quote through `readableQuoteUsd`** before
+  any other check: Base/Arc video, music, speech and realface, and both
+  Solana helpers. That covers `solanaPaidPost`, which used to hand the caller
+  a null. An unreadable amount is refused unsigned ("no charge was made"). A
+  `"0"` quote on these paid routes is refused as what it is, "a $0 quote for a
+  paid call", not as unreadable. The async helper's check that a fresh poll
+  challenge did not change the amount now compares parsed values, not
+  `String()`.
+- **The signer is a second guard.** Every hand-built payment (Base/Arc
+  video, music, speech and realface; every Solana signature, polls
+  included) passes `maxAmount` at the quote tolerance ceiling to
+  `createPaymentPayload` / `createSolanaPaymentPayload`. The SDK then refuses
+  any larger amount before signing, whatever the caller's check concluded.
+  The onramp's $0 authorization passes `maxAmount: 0n`.
 
 ## 0.57.0
 

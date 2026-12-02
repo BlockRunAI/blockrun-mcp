@@ -13,7 +13,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { amountToUsd, assertQuoteNearEstimate, reserveBudget, recordActualSpend } from "../utils/budget.js";
+import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
 import { formatError, isPaymentRejectionError } from "../utils/errors.js";
@@ -21,6 +21,7 @@ import { launchTopUp } from "../utils/onramp.js";
 import { fetchWithTimeout } from "../utils/http.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
+import type { Preflight } from "../utils/preflight.js";
 import { getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
 import { apiAuthHeaders, isApiKeyMode } from "../utils/auth.js";
 import { apiKeyPost } from "../utils/api-key-call.js";
@@ -115,6 +116,35 @@ export function speechCost(model: string, input: string): number {
   return withTxFee(Math.max(raw, MIN_PAYMENT_USD));
 }
 
+/**
+ * Everything blockrun_speech does before its budget gate for a PAID action
+ * (speak, sound_effect; see utils/preflight.ts): the input checks it answers
+ * unpaid, then the reserve. action:"voices" is free and never reaches it.
+ */
+export function speechPreflight(args: {
+  action: "speak" | "sound_effect";
+  input?: string;
+  model: string;
+}): Preflight<{ input: string }> {
+  const { action, input, model } = args;
+  if (!input?.trim()) {
+    return { ok: false, reason: `'input' is required for action:"${action}" — the text to ${action === "speak" ? "synthesize" : "describe the sound effect"}.` };
+  }
+  if (action === "sound_effect") {
+    if (input.length > 1000) {
+      return { ok: false, reason: `Sound effect description too long: ${input.length} characters (max 1000).` };
+    }
+    return { ok: true, usd: SOUND_EFFECT_COST, input };
+  }
+  // Defensive default — the MCP SDK applies the zod default, but a
+  // direct caller may omit model.
+  const modelInfo = SPEECH_MODELS[model] ?? SPEECH_MODELS["elevenlabs/flash-v2.5"];
+  if (input.length > modelInfo.maxInputChars) {
+    return { ok: false, reason: `Input too long: ${input.length.toLocaleString("en-US")} characters (max ${modelInfo.maxInputChars.toLocaleString("en-US")} for ${model}). Split the text or use elevenlabs/flash-v2.5 (40k max).` };
+  }
+  return { ok: true, usd: speechCost(model, input), input };
+}
+
 export function registerSpeechTool(server: McpServer, budget: BudgetState): void {
   server.registerTool(
     "blockrun_speech",
@@ -181,12 +211,12 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // amount 1000, audio/sound-effects at 52501, probed 2026-09-05), so the
         // "Base only" refusal this tool carried was stale, not protective.
 
-        if (!input?.trim()) {
-          return {
-            content: [{ type: "text", text: formatError(`'input' is required for action:"${action}" — the text to ${action === "speak" ? "synthesize" : "describe the sound effect"}.`) }],
-            isError: true,
-          };
+        // The input checks and the reserve, shared with blockrun_quote.
+        const pre = speechPreflight({ action, input, model });
+        if (!pre.ok) {
+          return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }
+        input = pre.input;
 
         // A ROOTED PATH, not a full URL. The three rails mount /v1 differently
         // (blockrun.ai/api, sol.blockrun.ai/api, api.blockrun.ai) and each helper
@@ -196,31 +226,16 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         let cost: number;
 
         if (action === "sound_effect") {
-          if (input.length > 1000) {
-            return {
-              content: [{ type: "text", text: formatError(`Sound effect description too long: ${input.length} characters (max 1000).`) }],
-              isError: true,
-            };
-          }
           path = "/v1/audio/sound-effects";
           body = { model: "elevenlabs/sound-effects", text: input, response_format };
           if (duration_seconds !== undefined) body.duration_seconds = duration_seconds;
           if (prompt_influence !== undefined) body.prompt_influence = prompt_influence;
-          cost = SOUND_EFFECT_COST;
+          cost = pre.usd;
         } else {
-          // Defensive default — the MCP SDK applies the zod default, but a
-          // direct caller may omit model.
-          const modelInfo = SPEECH_MODELS[model] ?? SPEECH_MODELS["elevenlabs/flash-v2.5"];
-          if (input.length > modelInfo.maxInputChars) {
-            return {
-              content: [{ type: "text", text: formatError(`Input too long: ${input.length.toLocaleString("en-US")} characters (max ${modelInfo.maxInputChars.toLocaleString("en-US")} for ${model}). Split the text or use elevenlabs/flash-v2.5 (40k max).`) }],
-              isError: true,
-            };
-          }
           path = "/v1/audio/speech";
           body = { model, input, voice: voice || "sarah", response_format };
           if (speed !== undefined) body.speed = speed;
-          cost = speechCost(model, input);
+          cost = pre.usd;
         }
 
         reservedCost = cost;
@@ -273,6 +288,8 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           // a maybe.
           let solQuotedUsd: number | null = null;
           const r = await solanaPaidPost(path, body, SPEECH_TIMEOUT, {
+            // The signer's own ceiling, under the quote check below.
+            maxAmount: quoteCeilingAtomic(cost),
             onPaidRequest: () => paid.arm(solQuotedUsd),
             onPaidResponse: () => paid.settle(),
             onQuote: (quotedUsd, quoteDetails) => {
@@ -329,7 +346,11 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         const terms = evmPaymentTerms(paymentRequired, details, rail);
         // Prefer the exact 402-quoted price (handles sound-effect duration and any
         // server-side price change) over the local estimate for billing + display.
-        billedUsd = amountToUsd(details.amount) ?? cost;
+        // Read strictly, and refused unsigned when unreadable: a null used to
+        // pass for the estimate here and skip the cap below, while the signer
+        // read the amount on its own (a ["5000000"] array signed $5.00).
+        const quotedUsd = readableQuoteUsd(details.amount, `${model} speech`);
+        billedUsd = quotedUsd;
 
         // WHAT was quoted, before how much. 0.49.0 added this to video (both
         // rails) and image (Solana) and left the identical hand-rolled flows
@@ -342,8 +363,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
           hint: `Retry on Solana (blockrun_wallet action:"chain" chain:"solana"), or report the quote.`,
         });
         // And the cap, against the REAL price rather than the estimate.
-        const quotedUsd = amountToUsd(details.amount);
-        if (quotedUsd !== null && quotedUsd > cost) {
+        if (quotedUsd > cost) {
           gate?.release();
           gate = reserveBudget(budget, agent_id, quotedUsd);
           if (!gate.allowed) throw new Error(`${gate.reason}. Use blockrun_wallet action:"report" to see usage or action:"delegate" to increase agent budget. No charge was made.`);
@@ -362,6 +382,8 @@ Returns a hosted audio URL — download immediately if you need to keep the file
             // The SDK refuses a 402 whose asset is not USDC on this network.
             asset: details.asset,
             extra: details.extra,
+            // Second guard: the signer itself refuses past the tolerance.
+            maxAmount: quoteCeilingAtomic(cost),
           }
         );
 
