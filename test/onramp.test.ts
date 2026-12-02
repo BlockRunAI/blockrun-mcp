@@ -164,3 +164,22 @@ test("the onramp authorization is signed for eip155:8453 with the 402's asset", 
   assert.equal(signedWith[0].options.asset, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
   assert.equal(signedWith[0].options.maxTimeoutSeconds, 300);
 });
+
+// A background media job pins the rail it paid on (utils/jobs.ts) and hands it
+// here from its out-of-funds branch. A chain switch since then must not word
+// another chain's funding steps — or open a Base onramp for a Solana job.
+test("launchTopUp follows the rail it is given, not the live chain", async () => {
+  for (const [rail, says] of [
+    ["solana", /To fund on Solana/],
+    ["arc", /To fund on Arc/],
+    ["account", /BlockRun account is out of credit/],
+  ] as const) {
+    fetchCall = 0; openCalls = []; signCalls = 0;
+    const r = await launchTopUp(rail); // the live chain (mocked above) is base
+    assert.equal(r.opened, false, rail);
+    assert.match(r.note, says, rail);
+    assert.equal(fetchCall, 0, `${rail}: no onramp mint`);
+    assert.equal(openCalls.length, 0, `${rail}: no browser opened`);
+    assert.equal(signCalls, 0, `${rail}: nothing signed`);
+  }
+});

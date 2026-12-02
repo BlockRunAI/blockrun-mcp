@@ -16,7 +16,7 @@
 // it needs its own module rather than a flag threaded through the 402 code.
 
 import { fetchWithTimeout } from "./http.js";
-import { JobFailedError, pollTimeoutFor } from "./poll.js";
+import { JobFailedError, notifyProgress, pollTimeoutFor, type AsyncJobProgress } from "./poll.js";
 import { ORIGIN_DID_NOT_ANSWER } from "./uncharged.js";
 import { RawCallSettledError } from "./settled-error.js";
 import { apiAuthHeaders } from "./auth.js";
@@ -282,9 +282,23 @@ export async function apiKeyAsyncPost(
     pollIntervalMs?: number;
     submitTimeoutMs?: number;
     pollTimeoutMs?: number;
+    /**
+     * Observation only (utils/jobs.ts): the accepted job's id and every
+     * status a poll reports. Never read back; a throw from it is swallowed.
+     */
+    onProgress?: (progress: AsyncJobProgress) => void;
+    /**
+     * The account API base the caller pinned when its paid phase started.
+     * Omitted: read now. Either way it is read ONCE, with the credential, and
+     * used for the submit and every poll, so a job that outlives a rail or
+     * chain change keeps talking to the gateway that billed it.
+     */
+    apiBase?: string;
   } = {},
 ): Promise<ApiKeyPostResult> {
   const startedAt = Date.now();
+  const apiBase = opts.apiBase ?? getApiBase();
+  const authHeaders = apiAuthHeaders();
   const pollBudgetMs = opts.pollBudgetMs ?? 600_000;
   const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
   const pollTimeoutMs = opts.pollTimeoutMs ?? 90_000;
@@ -295,10 +309,10 @@ export async function apiKeyAsyncPost(
   let submit: Response;
   try {
     submit = await fetchWithTimeout(
-      `${getApiBase()}${endpoint}`,
+      `${apiBase}${endpoint}`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json", ...apiAuthHeaders() },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify(body),
       },
       opts.submitTimeoutMs ?? 95_000,
@@ -356,8 +370,10 @@ export async function apiKeyAsyncPost(
     );
   }
 
-  const absolutePollUrl = resolveGatewayUrl(pollUrl);
+  const absolutePollUrl = resolveGatewayUrl(pollUrl, apiBase);
   let lastStatus = typeof submitted.status === "string" ? submitted.status : "queued";
+  // The gateway accepted the job, and this rail bills on acceptance.
+  notifyProgress(opts.onProgress, { jobId, status: lastStatus, chargedAtSubmit: true });
 
   // From here on the account has paid. Every give-up below says so, names the
   // job, and carries the cost, because the natural next move after a bare
@@ -376,7 +392,7 @@ export async function apiKeyAsyncPost(
     try {
       poll = await fetchWithTimeout(
         absolutePollUrl,
-        { method: "GET", headers: { ...apiAuthHeaders() } },
+        { method: "GET", headers: { ...authHeaders } },
         timeout,
       );
     } catch {
@@ -387,6 +403,7 @@ export async function apiKeyAsyncPost(
     }
     const data = await readJson(poll);
     if (typeof data.status === "string") lastStatus = data.status;
+    if (typeof data.status === "string") notifyProgress(opts.onProgress, { status: lastStatus });
 
     if (poll.status === 202 && (lastStatus === "queued" || lastStatus === "in_progress")) continue;
     if (TERMINAL_FAILURES.has(lastStatus)) {

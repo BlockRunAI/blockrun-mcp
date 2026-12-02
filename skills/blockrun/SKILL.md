@@ -8,7 +8,7 @@ description: |
   TOOLS: blockrun_chat, blockrun_image, blockrun_video, blockrun_music, blockrun_speech,
   blockrun_search, blockrun_exa, blockrun_markets, blockrun_polymarket_read, blockrun_polymarket,
   blockrun_price, blockrun_dex, blockrun_defi, blockrun_rpc, blockrun_phone,
-  blockrun_realface, blockrun_modal, blockrun_models, blockrun_wallet.
+  blockrun_realface, blockrun_modal, blockrun_models, blockrun_wallet, blockrun_jobs.
   TRIGGERS: blockrun, x402, use grok, use gpt, use deepseek, compare models, generate image,
   generate video, generate music, text to speech, web search, news search, prediction market,
   crypto price, on-chain data, blockchain rpc, phone call, run code remotely, pay per call
@@ -99,9 +99,10 @@ Deeper wallet, budget and x402 mechanics — including calling the HTTP API dire
 |---|---|---|
 | Anything a language model can answer | `blockrun_chat` | See routing modes below |
 | Make an image | `blockrun_image` | Also `/edit` for changes to an existing image |
-| Make a video | `blockrun_video` | Async — submit, then poll |
+| Make a video | `blockrun_video` | Async — may answer "pending" with a `job_id`; collect it with `blockrun_jobs` |
 | Video of one *specific* real person | `blockrun_realface` | Enroll a face, then pass `real_face_asset_id` to `blockrun_video` |
-| Make music | `blockrun_music` | Full-length tracks |
+| Make music | `blockrun_music` | Full-length tracks; same `job_id` / `blockrun_jobs` flow as video |
+| Collect a pending video / music job | `blockrun_jobs` | Free, never charges. Omit `job_id` to list this session's jobs |
 | Speak text aloud | `blockrun_speech` | Also sound effects |
 | "What just happened" — news, live web | `blockrun_search` | Freshest; flat $0.08 per call |
 | Research, papers, competitors, page contents | `blockrun_exa` | Semantic, not keyword |
@@ -170,7 +171,8 @@ authoritative** — this list would go stale within a release.
 | "Insufficient balance" | `blockrun_wallet action: "status"`, then fund — or switch to a free model. |
 | Balance funded but still zero | Wait for network confirmation and re-check; Base finality is seconds, not instant. |
 | A model id 404s | It was delisted. `blockrun_models` for the live list; some ids redirect, some are gone. |
-| Video job never finishes | Video is async by design. Poll the job id; minutes, not seconds. |
+| Video / music answered "pending" | The job is still running in the background. Call `blockrun_jobs` with its `job_id` (each call waits up to `wait_seconds`, default 50) — never re-run the tool, which starts and charges a new job. |
+| A video / music call timed out in the client | The job may have kept running. `blockrun_jobs` with no `job_id` lists this session's jobs and their results. |
 | Price does not match what you expected | Read the 402, not a remembered figure. Prices move. |
 | Per-call cap refused to sign | That is a client-side spending hook, not BlockRun rejecting the call. |
 

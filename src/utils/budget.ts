@@ -399,12 +399,15 @@ export function recordActualSpend(
   actualUsd: number | null | undefined,
   estimate: number,
   agentId?: string,
-): void {
+): number {
   const cost =
     typeof actualUsd === "number" && Number.isFinite(actualUsd) && actualUsd >= 0
       ? actualUsd
       : Math.max(0, estimate);
   recordSpending(budget, cost, agentId);
+  // Returned so a caller can SHOW what was booked (utils/jobs.ts lists it)
+  // without restating the fallback rule above.
+  return cost;
 }
 
 /**

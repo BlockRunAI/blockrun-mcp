@@ -51,7 +51,7 @@ Verified live 2026-09-08 with an unauthenticated GET (a 410 is free to fetch).
 lists any Surf route. **No 402 is ever issued, so no payment can be made.**
 
 `blockrun_surf` was **removed from the server in 0.49.0** and is no longer one of
-the <!-- br:mcp.tools -->19<!-- /br:mcp.tools --> tools: a tool that can only
+the <!-- br:mcp.tools -->20<!-- /br:mcp.tools --> tools: a tool that can only
 return an error is not worth the schema every agent carries on every turn. An
 MCP client will answer an unknown-tool error if a config still names it. Nothing
 can be charged either way. Do not describe this as a temporary outage — it is

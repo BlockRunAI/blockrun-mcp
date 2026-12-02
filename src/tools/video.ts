@@ -16,6 +16,7 @@ import { isApiKeyMode } from "../utils/auth.js";
 import { apiKeyAsyncPost, BilledJobError } from "../utils/api-key-call.js";
 import { evmPaymentTerms, railNetwork } from "../utils/payment-terms.js";
 import { isBlockedFetchHostResolved } from "../utils/ssrf.js";
+import { CANCELLED_BEFORE_PAYMENT, defaultJobRegistry, jobHandler, type JobRail, type JobRegistry } from "../utils/jobs.js";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createPaymentPayload,
@@ -58,6 +59,10 @@ export const VIDEO_PAYMENT_AUTH_SECONDS = 600;
 // "15 min Solana hard cap" is a true total, not a polling budget that starts
 // after a submit of unbounded length.
 export const SOLANA_VIDEO_TOTAL_BUDGET_MS = 900_000;
+// The longest a caller may ask one blockrun_video call to wait (wait_seconds)
+// before it answers with a job handle: the longest budget any rail has. The
+// job itself runs on the deadlines above whatever the caller waits.
+export const VIDEO_MAX_WAIT_SECONDS = SOLANA_VIDEO_TOTAL_BUDGET_MS / 1000;
 
 // Video pricing mirrors the gateway's calculateVideoPrice() + addTransactionFee()
 // (blockrun/src/lib/models.ts). Two regimes:
@@ -440,13 +445,13 @@ function isPaymentRefusal(err: unknown): boolean {
   return err instanceof Error && err.name === "PaymentError";
 }
 
-export function registerVideoTool(server: McpServer, budget: BudgetState): void {
+export function registerVideoTool(server: McpServer, budget: BudgetState, jobs: JobRegistry = defaultJobRegistry): void {
   server.registerTool(
     "blockrun_video",
     {
       description: `Generate short AI videos via BlockRun x402 on the active Base, Solana or Arc chain (async, client-polled).
 
-Turns a text prompt (and optional seed image) into a short video clip (MP4, or MOV on Seedance 2.5). The tool submits the job, then polls until the video is ready (typical total wall-time 60-180s; 9 min Base / 15 min Solana hard cap). On the wallet rails payment settles only when upstream returns a finished video — if the job fails you are not charged; if this client gives up while a paid poll is still in flight the gateway may still settle, and the error text says so. On the account rail the job is billed when the gateway accepts it, so a job that fails or outlives the poll budget is still charged — the error names it.
+Turns a text prompt (and optional seed image) into a short video clip (MP4, or MOV on Seedance 2.5). The job is submitted and polled in the background (typical total wall-time 60-180s; 9 min Base / 15 min Solana hard cap). This call waits up to wait_seconds (default 50); if the clip is not ready it answers status "pending" with a job_id while the job keeps running — collect it with blockrun_jobs, never by calling blockrun_video again (that starts and charges a new job). On the wallet rails payment settles only when upstream returns a finished video — if the job fails you are not charged; if this client gives up while a paid poll is still in flight the gateway may still settle, and the error text says so. On the account rail the job is billed when the gateway accepts it, so a job that fails or outlives the poll budget is still charged — the error names it.
 
 Models. Every rate below is what you are CHARGED (margin and transaction fee included), at the 720p baseline Seedance renders by default with synced audio (on for every input):
 - xai/grok-imagine-video ($0.05/sec at 480p default, $0.07/sec at 720p; 8s default -> $0.401/clip, 1-15s) — stylized, fast. 480p/720p only.
@@ -486,9 +491,10 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         watermark: z.boolean().optional().describe("Seedance only: burn the provider watermark into the output. Defaults off."),
         return_last_frame: z.boolean().optional().describe("Seedance only: also return the final frame as an image URL, to seed the next clip in a chain."),
         agent_id: z.string().optional().describe("Agent identifier for budget tracking and enforcement."),
+        wait_seconds: z.number().int().min(0).max(VIDEO_MAX_WAIT_SECONDS).optional().describe("Seconds to wait for the result before answering \"pending\" with a job_id (default 50, under the ~60s timeout many MCP clients apply). The job runs on either way; collect it with blockrun_jobs."),
       },
     },
-    async ({ prompt, image_url, real_face_asset_id, duration_seconds, generate_audio, resolution, aspect_ratio, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame, model, agent_id }) => {
+    jobHandler(jobs, "blockrun_video", VIDEO_MAX_WAIT_SECONDS, async ({ prompt, image_url, real_face_asset_id, duration_seconds, generate_audio, resolution, aspect_ratio, last_frame_url, reference_image_urls, reference_videos, reference_audios, bitrate_mode, output_format, camera_fixed, safety_identifier, seed, watermark, return_last_frame, model, agent_id }, job) => {
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
       let gate: ReturnType<typeof reserveBudget> | undefined;
@@ -517,9 +523,14 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
       // invites paying again (audit round 3, D13).
       let bookedUsd: number | null = null;
       const book = (paidUsd: number | null) => {
-        recordActualSpend(budget, paidUsd, estimatedCost, agent_id);
+        job.booked(recordActualSpend(budget, paidUsd, estimatedCost, agent_id));
         bookedUsd = paidUsd ?? estimatedCost;
       };
+      // The rail and gateway this job pays on, fixed when its paid phase
+      // starts (below). Unset before that: the catch then reads them live, as
+      // it always did, for the pre-payment refusals.
+      let pin: { rail: JobRail; apiBase: string } | undefined;
+      const accountRail = () => (pin ? pin.rail === "account" : isApiKeyMode());
       try {
         const selectedModel = model || "xai/grok-imagine-video";
 
@@ -747,6 +758,18 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         ].filter(Boolean).map((x) => ` · ${x}`).join("");
         const confirm = await confirmSpend(server, { usd: estimatedCost, label: `video · ${selectedModel} · ${billedSeconds}s${referenceLabel}` });
         if (!confirm.ok) return { content: [{ type: "text", text: confirm.reason ?? "Charge cancelled." }] };
+        // The paid phase starts here: the job is registered (utils/jobs.ts), so
+        // a call whose wait window the dialog already used up still gets a handle.
+        // Pin the rail and the gateway NOW, for the rest of the job: it can
+        // outlive this call (utils/jobs.ts), and a chain switch meanwhile
+        // (blockrun_wallet action:"chain") must not send its payment-signed
+        // polls to the other chain's gateway, nor reword its outcome for a
+        // rail it never paid on. Nothing about what is signed changes.
+        const pinned = { rail: (isApiKeyMode() ? "account" : getChain()) as JobRail, apiBase: getApiBase() };
+        pin = pinned;
+        // A client that cancelled during validation or the dialog gets no paid
+        // phase at all: nothing registered, signed or sent (finally releases).
+        if (!job.begin({ model: selectedModel, rail: pinned.rail, estimateUsd: estimatedCost })) return CANCELLED_BEFORE_PAYMENT;
 
         const body: Record<string, unknown> = { model: selectedModel, prompt };
         if (image_url) body.image_url = image_url;
@@ -774,7 +797,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         }
 
         // ---- Rail 1: account API key. No quote, no signature, no expiry. ----
-        if (isApiKeyMode()) {
+        if (pinned.rail === "account") {
           // Not wrapped in sendPaid: this rail bills at SUBMIT and the helper
           // already classifies every post-submit exit as a BilledJobError
           // (certain or unknown). Arming the tracker here would make a
@@ -785,6 +808,8 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
             pollBudgetMs: VIDEO_TOTAL_BUDGET_MS,
             pollIntervalMs: POLL_INTERVAL_MS,
             pollTimeoutMs: VIDEO_POLL_TIMEOUT_MS,
+            onProgress: job.progress,
+            apiBase: pinned.apiBase,
           });
           book(paidUsd);
           const clip = (data as { data?: Array<{ url?: string; source_url?: string; duration_seconds?: number; request_id?: string; backed_up?: boolean; last_frame_url?: string; last_frame_backed_up?: boolean }> }).data?.[0];
@@ -824,7 +849,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         }
 
         // ---- Rail 2: Solana wallet. ----
-        if (getChain() === "solana") {
+        if (pinned.rail === "solana") {
           // Loaded only on the Solana branch so Base-only test harnesses and
           // installations never need to initialize SVM payment dependencies.
           const { solanaPaidAsyncPost } = await import("../utils/solana-402.js");
@@ -874,6 +899,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
               // quote probe aborting (C32/C37).
               onPaidRequest: () => { paidRequestSent = true; paid.arm(quotedUsd); },
               onPaidResponse: () => paid.settle(),
+              onProgress: job.progress,
             },
           );
           paid.settle();
@@ -918,7 +944,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         const privateKey = getOrCreateWalletKey();
         const account = privateKeyToAccount(privateKey);
         // ---- Rail 3: Base wallet. ----
-        const submitUrl = `${getApiBase()}/v1/videos/generations`;
+        const submitUrl = `${pinned.apiBase}/v1/videos/generations`;
 
         // Step 1: get 402 with price + requirements
         const resp402 = await fetchWithTimeout(submitUrl, {
@@ -936,7 +962,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         if (!prHeader) throw new Error("No PAYMENT-REQUIRED header in 402 response");
 
         const paymentRequired = parsePaymentRequired(prHeader);
-        const evmRail = getChain() === "arc" ? "arc" : "base";
+        const evmRail = pinned.rail === "arc" ? "arc" : "base";
         const details = extractPaymentDetails(paymentRequired, railNetwork(evmRail));
         // Network = the active rail, lifetime within the 1h ceiling — refused
         // unsigned otherwise (utils/payment-terms.ts). The catch formats it;
@@ -963,7 +989,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // within a cent (verify:prices), so a quote far above it is a reprice or
         // a substituted model — refuse it unsigned rather than re-reserve it.
         try {
-          assertVideoQuoteSane(settledUsd, estimatedCost, selectedModel, getChain() === "arc" ? "arc" : "base", details.resource?.description);
+          assertVideoQuoteSane(settledUsd, estimatedCost, selectedModel, evmRail, details.resource?.description);
         } catch (err) {
           return { content: [{ type: "text", text: formatError(err instanceof Error ? err.message : String(err)) }], isError: true };
         }
@@ -1047,10 +1073,12 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         // resolveGatewayUrl, not concatenation: it keeps the poll on the origin
         // that took the payment. A paid job polled on the wrong host is money
         // spent for a result that can never be collected.
-        const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url);
+        const pollAbsoluteUrl = resolveGatewayUrl(submitData.poll_url, pinned.apiBase);
         jobId = submitData.id;
 
         let lastStatus = submitData.status || "queued";
+        // Observation only: what a pending answer shows (utils/jobs.ts).
+        job.progress({ jobId, status: lastStatus, chargedAtSubmit: false });
         let spendBooked = false;
         let completed: {
           url: string;
@@ -1112,6 +1140,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
           };
 
           lastStatus = pollData.status || lastStatus;
+          job.progress({ status: lastStatus });
 
           // Settlement happens SERVER-SIDE on the first poll the gateway
           // answers with status "completed" — the USDC is gone the moment we
@@ -1232,8 +1261,8 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    the clip price), and the one thing the caller must not do is
         //    "try again": that submits and bills a second job.
         if (err instanceof BilledJobError) {
-          recordActualSpend(budget, err.paidUsd, estimatedCost, agent_id);
-          const account = isApiKeyMode();
+          job.booked(recordActualSpend(budget, err.paidUsd, estimatedCost, agent_id));
+          const account = accountRail();
           const billedTo = account ? "the BlockRun account" : "the Solana wallet";
           const what = err.billing === "billed"
             ? `Video generation did not return a clip, but the job was billed to ${billedTo} when the gateway accepted it${err.jobId ? ` (job ${err.jobId})` : ""}.`
@@ -1254,7 +1283,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    apiKeyAsyncPost itself ("out of credit"), so nothing to add.
         if (isPaymentRefusal(err)) {
           return {
-            content: [{ type: "text", text: `Video generation needs USDC — your wallet is out of funds. ${(await launchTopUp()).note}\nError: ${errMsg}` }],
+            content: [{ type: "text", text: `Video generation needs USDC — your wallet is out of funds. ${(await launchTopUp(pin?.rail)).note}\nError: ${errMsg}` }],
             isError: true,
           };
         }
@@ -1266,15 +1295,18 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    chain, decides: 0.50.0 booked on the Solana rail for ANY timeout,
         //    including the unpaid quote probe aborting before anything was
         //    signed (C32/C37).
-        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCost, what: "Video generation", note: reclaim.trim() || undefined });
-        if (giveUp) return { content: [{ type: "text", text: giveUp.text }], isError: true };
+        const giveUp = settleGiveUp(paid, err, { budget, agentId: agent_id, estimateUsd: estimatedCost, what: "Video generation", note: reclaim.trim() || undefined, account: pin ? pin.rail === "account" : undefined });
+        if (giveUp) {
+          job.booked(giveUp.bookedUsd);
+          return { content: [{ type: "text", text: giveUp.text }], isError: true };
+        }
         // 5. The gateway answered a poll with "failed" on a route that charges
         //    on completion: nothing was charged, whatever the upstream text
         //    says (MiniMax's is "The operation was aborted due to timeout" —
         //    C13). No reclaim note: there is no finished job.
         if (err instanceof JobFailedError) {
           return {
-            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5" }) }],
+            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", rail: pin?.rail }) }],
             isError: true,
           };
         }
@@ -1284,7 +1316,7 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    would promise "no payment was taken" on a settled-at-submit route.
         if (hasLabelledServerStatus(errMsg)) {
           return {
-            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent }) + reclaim }],
+            content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent, rail: pin?.rail }) + reclaim }],
             isError: true,
           };
         }
@@ -1294,19 +1326,19 @@ Returns a permanent blockrun-hosted video URL (the gateway mirrors the asset to 
         //    settlement needs a signed poll to observe "completed", so nothing
         //    settled. (On the account rail every post-submit exit is step 2.)
         if (isTimeoutError(err)) {
-          const base = !isApiKeyMode();
+          const base = !accountRail();
           return {
             content: [{ type: "text", text: `Video generation timed out.${base ? ` No payment was taken.${reclaim}` : ""}\nError: ${errMsg}` }],
             isError: true,
           };
         }
         return {
-          content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent }) }],
+          content: [{ type: "text", text: formatError(`Video generation failed: ${errMsg}`, { altModels: "bytedance/seedance-2.0, xai/grok-imagine-video-1.5", afterPayment: paidRequestSent, rail: pin?.rail }) }],
           isError: true,
         };
       } finally {
         gate?.release();
       }
-    }
+    }),
   );
 }

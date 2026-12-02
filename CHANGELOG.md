@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Added — video and music answer with a job handle instead of blocking
+
+`blockrun_video` polled for up to 9 minutes (Base) or 15 (Solana), and
+`blockrun_music` for up to ~6, inside one tool call. Many MCP clients give up
+on a tool call after about 60 seconds. The job kept running in this server
+and usually finished, and on Base the finishing poll is what settles the
+payment, but the result went to a call the client had already dropped.
+The money was paid, nothing was delivered, and running the tool again paid
+a second time.
+
+- **Both tools now answer within `wait_seconds`** (default 50, up to the
+  tool's full budget) of the call's start. Validation and the
+  `BLOCKRUN_CONFIRM_SPEND` dialog count, because the client's own timeout
+  counts them; if they used the window up, the call answers "pending" as
+  soon as the paid phase starts. A job that finishes in the window is
+  returned exactly as before. One that does not gets a
+  non-error `status: "pending"` answer with a `job_id`, the gateway job id
+  once known, the last gateway status, elapsed time, and where the money
+  stands on that rail. On Base and Arc no charge has been observed until the
+  finished result is delivered. Solana music and the account rail are billed
+  when the gateway accepts the job. The answer tells the agent not to call
+  the tool again and to collect the job with `blockrun_jobs`.
+- **New tool `blockrun_jobs`** returns a job's final result exactly as the
+  tool would have, errors included, or waits up to `wait_seconds` and answers
+  "pending" again. Without `job_id` it lists this session's jobs, so a call
+  the client timed out on can still be found. Reading a job never polls the
+  gateway, signs or books anything. A result returned on a request the client
+  had already abandoned does not count as collected. Jobs live in memory: a
+  restarted server forgets them. Beyond 50 finished jobs, collected ones are
+  dropped first, oldest finish first; an uncollected result goes only past a
+  hard ceiling of 200.
+- **The payment logic did not change.** The job runs the same handler on its
+  own deadlines: reservation, in-flight tracking, deadlines clamped to the
+  signed authorization, booking at observed settlement, and the error
+  classification. The wait window only decides when the call returns.
+  Nothing is aborted when it ends. A decline still returns at once.
+- **A job keeps the rail it started on.** The gateway, the rail and the auth
+  mode are pinned when the paid phase starts. A `blockrun_wallet
+  action:"chain"` switch while a job runs no longer sends a Base job's
+  payment-signed polls to the Solana gateway (the job could never have been
+  collected), and its outcome — including the out-of-funds top-up steps —
+  is worded for the rail it paid on.
+- **A call cancelled before payment starts does nothing.** If the client
+  cancels during validation or the confirm dialog, the tool returns without
+  registering a job, signing or sending anything.
+- `blockrun_jobs` ships in the `full` and `media` profiles, wherever video or
+  music is registered. That makes 20 tools.
+
 ## 0.57.0
 
 ### Fixed — the SDK can no longer sign more than a call is allowed to spend

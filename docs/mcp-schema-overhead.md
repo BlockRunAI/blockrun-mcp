@@ -11,19 +11,19 @@ which fails the build when the README card disagrees with a live measurement.
 
 Written 2026-09-01, verified against `@modelcontextprotocol/sdk` 1.29.0. Numbers re-measured
 2026-09-26 for the Seedance video parameter expansion and its review pass, and since kept current
-by `test/schema-tokens.test.ts` (last: 2026-12-01, Gemini 2.5 Flash leaving `mode:"cheap"`).
+by `test/schema-tokens.test.ts` (last: 2026-12-02, `blockrun_jobs` and the media `wait_seconds` input).
 
 ## Our number
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 19 | 14,535 |
+| `full` *(default)* | 20 | 15,011 |
 | `trading` | 8 | 5,619 |
-| `media` | 7 | 7,124 |
+| `media` | 8 | 7,600 |
 | `research` | 5 | 2,821 |
 | `chat` | 3 | 2,169 |
 
-Descriptions are ~55% of it, input schemas ~41%. `--profile trading` costs 61% less than the
+Descriptions are ~55% of it, input schemas ~41%. `--profile trading` costs 63% less than the
 default for the same workflow.
 
 These figures move with every description edit, so they are not the source of truth — the README
@@ -58,7 +58,7 @@ It is a JSON Schema *dialect declaration*, and as far as can be verified it does
 block the model carries on every turn, and the server author never wrote it and cannot see it in
 their source.
 
-Cost: **~15 tokens per tool.** For us, 19 tools → ~285 tokens. On a 49-tool server of the kind
+Cost: **~15 tokens per tool.** For us, 20 tools → ~300 tokens. On a 49-tool server of the kind
 Uber cited, ~735 tokens. Nobody's tool budget is blown by this, but it is 100% waste, it is
 invisible from the source code, and it is in essentially every SDK-built server in the ecosystem.
 
