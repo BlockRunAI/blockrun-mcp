@@ -82,12 +82,18 @@ is handled now:
   double-send guard, where a 402 used to clear it as "nothing moved". On Base
   and Arc, exa and defi still explain the routes' 502-without-nonce-release
   case.
-- **A refused payment the SDK tags "paid-or-in-doubt" is treated as in
-  doubt.** `SolanaLLMClient` tags a 402 to the paid request this way, because
-  the gateway may have broadcast the transfer before refusing. It is booked as
-  a precaution, the reply says it may have been charged, and chat does not
-  fall back to another paid model. An untagged refusal still means nothing
-  was charged.
+- **A refused payment is in doubt only when it may have been broadcast.**
+  `SolanaLLMClient` tags every 402 to the paid request "paid-or-in-doubt",
+  which means "not safe to sign again". That includes the gateway's
+  verify-phase refusal (`code: "PAYMENT_INVALID"`, "Payment verification
+  failed"), which is an unfunded wallet's answer: the transfer was only
+  simulated, never broadcast. A tagged refusal is treated as in doubt only
+  when its body is not from the verify phase, for example a
+  `SETTLEMENT_FAILED`, an unreadable body or an unknown phase. In that case
+  it is booked as a precaution, the reply says it may have been charged, and
+  chat does not fall back to another paid model. An unfunded wallet books
+  nothing, gets the funding guidance, and the routing loop may try the next
+  model.
 - **`SpendLimitError`** (the limit above) means nothing was signed. It books
   nothing and gives no funding advice, and the chat routing loop may try the
   next model under the same limit. Base image used to answer any

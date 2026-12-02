@@ -501,14 +501,29 @@ test("promptQuoteChars never counts fewer input tokens than the gateway's estima
 
 // --------------------------------- the SDK's "paid-or-in-doubt" tag ----
 //
-// On Solana a 402 to the PAID request is tagged paid-or-in-doubt by the SDK
-// (SolanaLLMClient.assertPaid): the gateway may have broadcast the transfer
-// before refusing. Honoured like a replay — booked, no retry, no fallback.
+// SolanaLLMClient tags every 402 to the PAID request paid-or-in-doubt unless
+// it is a safe stale-blockhash retry. The tag means "not safe to sign again";
+// whether the payment may have SETTLED is the body's phase. sol.blockrun.ai's
+// real bodies (blockrun-sol origin/main, chat/completions/route.ts):
+const SOL_VERIFY_UNFUNDED = {
+  error: "Payment verification failed",
+  message: "Payer 4Nd1mYwPq4vGnXc8u6ZsZkzh7bT2bR8xJdQ3m1yKpWQe holds 0.000000 USDC on Solana; this request needs 0.081000. Nothing was charged. Fund the wallet with USDC on Solana and send the request again.",
+  code: "PAYMENT_INVALID",
+  reason: "insufficient_funds",
+  balance_usdc: "0.000000",
+  required_usdc: "0.081000",
+};
+const SOL_SETTLE_FAILED = {
+  error: "Payment settlement failed",
+  message: "Payment settlement did not confirm, so the output was not delivered. Check your wallet before paying again: a payment that landed is reviewed manually. If it did not land, sign a new payment and send the request again.",
+  code: "SETTLEMENT_FAILED",
+  reason: "settlement_failed",
+};
 
-test("solana · search: a post-payment 402 the SDK tags in doubt is booked as a precaution and says MAY", async () => {
+test("solana · search: a SETTLE-phase refusal is in doubt — booked as a precaution, says MAY", async () => {
   wallet.setChain("solana");
   quoteFor = (r) => r;
-  paidResponse = () => Response.json({ error: "settlement_failed", message: "Settlement failed" }, { status: 402 });
+  paidResponse = () => Response.json(SOL_SETTLE_FAILED, { status: 402 });
   const { call, budget } = harness(registerSearchTool as Register);
   const res = await call({ body: { query: "fed" } });
   const out = textOf(res);
@@ -520,10 +535,10 @@ test("solana · search: a post-payment 402 the SDK tags in doubt is booked as a 
   assert.ok(budget.spent > 0, "in doubt is booked, not $0");
 });
 
-test("solana · chat routing: a post-payment 402 the SDK tags in doubt stops the loop — no second model is paid", async () => {
+test("solana · chat routing: a SETTLE-phase refusal stops the loop — no second model is paid", async () => {
   wallet.setChain("solana");
   quoteFor = (r) => r;
-  paidResponse = () => Response.json({ error: "settlement_failed", message: "Settlement failed" }, { status: 402 });
+  paidResponse = () => Response.json(SOL_SETTLE_FAILED, { status: 402 });
   const { call, budget } = harness(registerChatTool as Register);
   const res = await call({ message: "hi", mode: "cheap", max_tokens: 1024, temperature: 1 });
   const out = textOf(res);
@@ -531,4 +546,51 @@ test("solana · chat routing: a post-payment 402 the SDK tags in doubt stops the
   assert.equal(seen.paid.length, 1, `exactly one payment, no fallback:\n${out}`);
   assert.match(out, /MAY have/, out);
   assert.ok(budget.spent > 0, out);
+});
+
+// The unfunded wallet — a fresh Solana install's first call. Nothing was
+// broadcast (the verifier simulated the transfer and it failed), so: nothing
+// booked, the funding guidance, and the routing loop may try the next model.
+
+test("solana · search: an UNFUNDED wallet's verify-phase refusal books nothing and says fund the wallet", async () => {
+  wallet.setChain("solana");
+  quoteFor = (r) => r;
+  paidResponse = () => Response.json(SOL_VERIFY_UNFUNDED, { status: 402 });
+  const { call, budget } = harness(registerSearchTool as Register);
+  const res = await call({ body: { query: "fed" } });
+  const out = textOf(res);
+  assert.equal(res.isError, true);
+  assert.equal(seen.paid.length, 1, out);
+  assert.match(out, /Fund the wallet|needs funding/, out);
+  assert.doesNotMatch(out, /MAY have|booked against your budget/, out);
+  assert.equal(budget.spent, 0, "nothing settled: no phantom booking");
+  assert.equal(budget.calls, 0);
+});
+
+test("solana · chat routing: an UNFUNDED wallet's refusal books nothing, may fall back, and ends with the funding hint", async () => {
+  wallet.setChain("solana");
+  quoteFor = (r) => r;
+  paidResponse = () => Response.json(SOL_VERIFY_UNFUNDED, { status: 402 });
+  const { MODEL_TIERS } = await import("../src/utils/constants.js");
+  const { call, budget } = harness(registerChatTool as Register);
+  const res = await call({ message: "hi", mode: "cheap", max_tokens: 1024, temperature: 1 });
+  const out = textOf(res);
+  assert.equal(res.isError, true);
+  assert.equal(seen.paid.length, MODEL_TIERS.cheap.length, `a refusal that charged nothing lets the loop try every model:\n${out}`);
+  assert.match(out, /Fund the wallet|needs funding/, out);
+  assert.doesNotMatch(out, /MAY have/, out);
+  assert.equal(budget.spent, 0, "nothing settled on any attempt");
+});
+
+test("solana · chat explicit model: an UNFUNDED wallet's refusal books nothing and says fund the wallet", async () => {
+  wallet.setChain("solana");
+  quoteFor = (r) => r;
+  paidResponse = () => Response.json(SOL_VERIFY_UNFUNDED, { status: 402 });
+  const { call, budget } = harness(registerChatTool as Register);
+  const res = await call({ message: "hi", model: "openai/gpt-5.6-terra", max_tokens: 1024, temperature: 1 });
+  const out = textOf(res);
+  assert.equal(res.isError, true);
+  assert.match(out, /Fund the wallet|needs funding/, out);
+  assert.doesNotMatch(out, /MAY have|second charge/, out);
+  assert.equal(budget.spent, 0);
 });

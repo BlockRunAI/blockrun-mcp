@@ -575,11 +575,13 @@ export function settlementOnThrow(
   //     In doubt, the same as a replay. On the unpaid probe it is "none".
   //   - any other PaymentError: the gateway refused the payment (its reason is
   //     in the message since 4.1, "Payment rejected by gateway: …"). "none",
-  //     as before — UNLESS the SDK tagged it "paid-or-in-doubt" (Solana's
-  //     post-payment 402, a finished job's poll payment): then it is the
-  //     SDK's own word that the payment may have settled, and it is treated
-  //     like a replay. The old sentence is still matched below for this
-  //     repo's own Solana helper, which writes it.
+  //     as before — UNLESS the SDK tagged it "paid-or-in-doubt" AND the body
+  //     does not place it in the gateway's verify phase (sdk-errors.ts,
+  //     isVerifyPhaseRefusal): a settlement-phase or unplaceable refusal may
+  //     have broadcast, and is treated like a replay. An unfunded wallet's
+  //     PAYMENT_INVALID is tagged too, but charged nothing: "none", and the
+  //     routing loop may go on. The old sentence is still matched below for
+  //     this repo's own Solana helper, which writes it.
   const sdk = classifySdkPaymentError(error);
   if (sdk) {
     if (sdk.kind === "replay") return "unknown";

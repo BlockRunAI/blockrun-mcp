@@ -87,12 +87,13 @@ export interface ReplayRefusal {
 export interface PaymentRejection {
   kind: "rejected";
   /**
-   * The SDK tagged the refusal "paid-or-in-doubt": the payment had been SENT
-   * and the SDK cannot rule out that it settled. SolanaLLMClient.assertPaid
-   * tags every post-payment 402 that is not a safe stale-blockhash retry (the
-   * gateway may have broadcast the transaction before refusing), and a
-   * finished Solana job's poll payment is tagged the same way. Untagged, or
-   * tagged "unpaid": the gateway refused it before anything could settle.
+   * The payment may have settled: the SDK tagged the refusal
+   * "paid-or-in-doubt" (it was sent, and is not safe to sign again) AND its
+   * body does not place it in the gateway's verify phase (see
+   * isVerifyPhaseRefusal). SolanaLLMClient.assertPaid tags every post-payment
+   * 402 that is not a safe stale-blockhash retry, so the tag alone also covers
+   * an unfunded wallet's verify failure, which charged nothing. Untagged, or a
+   * verify-phase body: the gateway refused it before anything could settle.
    */
   inDoubt: boolean;
   statusCode?: number;
@@ -162,7 +163,15 @@ export function classifySdkPaymentError(err: unknown): SdkPaymentError | null {
   for (const e of chain) {
     if (e.name === "PaymentError") {
       // The tag may sit on the PaymentError itself or on an error wrapping it.
-      const inDoubt = chain.some((x) => sdkRetryDisposition(x) === "paid-or-in-doubt");
+      // It means "not safe to sign again", which is broader than "may have
+      // settled": SolanaLLMClient.assertPaid tags every 402 to the paid
+      // request that is not a safe stale-blockhash retry — including the
+      // gateway's VERIFY-phase refusal, which comes from simulating the
+      // transaction, before anything is broadcast. That is the unfunded
+      // wallet's answer, and it charged nothing. So the tag puts a refusal in
+      // doubt only when the body does not place it in the verify phase.
+      const tagged = chain.some((x) => sdkRetryDisposition(x) === "paid-or-in-doubt");
+      const inDoubt = tagged && !isVerifyPhaseRefusal(e);
       return {
         kind: "rejected",
         inDoubt,
@@ -172,6 +181,45 @@ export function classifySdkPaymentError(err: unknown): SdkPaymentError | null {
     }
   }
   return null;
+}
+
+/** The SDK's own normaliser for payment signals (normalizePaymentSignal): lowercase, no `_ - : ` or spaces. */
+function signal(value: unknown): string {
+  return typeof value === "string" ? value.toLowerCase().replace(/[_\-\s:]/g, "") : "";
+}
+
+/**
+ * True when a refused payment's body says the gateway refused it while
+ * VERIFYING, before settlement started — so nothing was broadcast and nothing
+ * can have been charged.
+ *
+ * The bodies, from sol.blockrun.ai (blockrun-sol src/app/api/v1/chat/
+ * completions/route.ts and src/lib/payment-rejection.ts):
+ *   verify  402 { error: "Payment verification failed", code: "PAYMENT_INVALID",
+ *               reason: "insufficient_funds" | "expired_signature" |
+ *               "amount_mismatch" | "verification_failed" | … }
+ *           402 { code: "PAYMENT_UNDERPAID", … } (the signed amount is short)
+ *   settle  402 { error: "Payment settlement failed", code: "SETTLEMENT_FAILED",
+ *               reason: "settlement_failed" | … }
+ *
+ * The same test the SDK applies before it will re-sign a stale blockhash
+ * (isSafeStaleBlockhashBody): any settlement-failed signal wins, then
+ * PAYMENT_INVALID or a "verification failed" label is the verify phase. The
+ * SDK keeps these on PaymentError.response: the body's `error` as `message`,
+ * its `message` as `detail`, and `code` and `reason` verbatim. Anything else —
+ * a settle-phase failure, an empty or unreadable body, an unknown phase — is
+ * not proven pre-settlement, and stays in doubt.
+ */
+function isVerifyPhaseRefusal(e: Record<string, unknown>): boolean {
+  const r = (e.response && typeof e.response === "object" ? e.response : {}) as Record<string, unknown>;
+  const code = signal(r.code);
+  const label = signal(r.message);
+  const detail = signal(r.detail);
+  const reason = signal(r.reason);
+  const text = signal(e.message);
+  if ([code, label, detail, reason, text].some((v) => v.includes("settlementfailed"))) return false;
+  return code === "paymentinvalid" || code === "paymentunderpaid" ||
+    label.includes("verificationfailed") || detail.includes("verificationfailed") || text.includes("verificationfailed");
 }
 
 /** True when the SDK refused a quote on `maxCostPerCall` — nothing signed, nothing charged. */
@@ -251,8 +299,8 @@ export function sdkPaymentErrorText(err: unknown): string | null {
     case "rejected":
       if (!c.inDoubt) return null;
       return (
-        `Error: the gateway refused the payment AFTER it was sent (${c.message || "no reason given"}), and the SDK marks this ` +
-        `refusal as possibly settled: on Solana the transaction may already have been broadcast before the refusal. So the charge ` +
+        `Error: the gateway refused the payment AFTER it was sent (${c.message || "no reason given"}), and not at verification — ` +
+        `the refusal came from settlement, or its phase is unknown, so the transfer may already have been broadcast. The charge ` +
         `MAY have gone through. Do not retry, and do not switch to another model or endpoint for this call: check blockrun_wallet ` +
         `action:"report" and the wallet's recent transactions first — a retry signs a NEW payment.`
       );

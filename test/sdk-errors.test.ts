@@ -195,11 +195,38 @@ test("polymarket fund: which refusals prove the deposit was never forwarded", as
   assert.equal(isDefiniteFundRejection(new APIError("API error after payment: 502", 502)), false);
 });
 
-// The SDK's own "paid-or-in-doubt" tag on a PLAIN PaymentError. SolanaLLMClient
-// tags every post-payment 402 that is not a safe stale-blockhash retry: the
-// gateway may have broadcast the transaction before it refused. That is the
-// SDK saying the payment may have settled, and it is honoured like a replay.
-test("a real SolanaLLMClient post-payment 402 is tagged paid-or-in-doubt, and read as in doubt everywhere", async () => {
+// The SDK's own "paid-or-in-doubt" tag on a PLAIN PaymentError means "not
+// safe to sign again", not "may have settled". SolanaLLMClient.assertPaid
+// tags every 402 to the paid request that is not a safe stale-blockhash
+// retry — the gateway's VERIFY-phase refusal included, and that one comes
+// from simulating the transaction: nothing was broadcast. So the phase in the
+// body decides. These are sol.blockrun.ai's real bodies (blockrun-sol
+// origin/main: src/app/api/v1/chat/completions/route.ts, the verify-failure
+// 402 and the settle-failure 402; payment-balance.ts, the unfunded message;
+// settle-outcome.ts, SETTLE_REFUSED_MESSAGE), driven through the real
+// SolanaLLMClient so the tag is the SDK's, not ours.
+const SOL_PAYER = "4Nd1mYwPq4vGnXc8u6ZsZkzh7bT2bR8xJdQ3m1yKpWQe";
+/** An unfunded wallet: verify-phase, simulation failed. Nothing was broadcast. */
+const SOL_VERIFY_UNFUNDED = {
+  error: "Payment verification failed",
+  message: `Payer ${SOL_PAYER} holds 0.000000 USDC on Solana; this request needs 0.001000. Nothing was charged. Fund the wallet with USDC on Solana and send the request again.`,
+  code: "PAYMENT_INVALID",
+  reason: "insufficient_funds",
+  balance_usdc: "0.000000",
+  required_usdc: "0.001000",
+  payer: SOL_PAYER,
+};
+/** The same verdict when the gateway's balance read failed: the generic message. */
+const SOL_VERIFY_GENERIC = { error: "Payment verification failed", message: "Email hello@blockrun.ai for help.", code: "PAYMENT_INVALID", reason: "insufficient_funds", payer: SOL_PAYER };
+/** A settle-phase failure: the transfer may have landed. */
+const SOL_SETTLE_FAILED = {
+  error: "Payment settlement failed",
+  message: "Payment settlement did not confirm, so the output was not delivered. Check your wallet before paying again: a payment that landed is reviewed manually. If it did not land, sign a new payment and send the request again.",
+  code: "SETTLEMENT_FAILED",
+  reason: "settlement_failed",
+};
+
+async function solanaPaidRefusal(paidBody: unknown): Promise<{ err: unknown; paidSends: number }> {
   const { SolanaLLMClient } = await import("@blockrun/llm");
   const { Keypair } = await import("@solana/web3.js");
   const bs58 = (await import("bs58")).default;
@@ -211,7 +238,7 @@ test("a real SolanaLLMClient post-payment 402 is tagged paid-or-in-doubt, and re
     if (u.hostname !== "sol.blockrun.ai" || u.pathname.includes("/solana/rpc")) throw new TypeError(`network is blocked in this test: ${url}`);
     if (new Headers(init?.headers).has("payment-signature")) {
       paidSends++;
-      return Response.json({ error: "insufficient_funds", message: "Settlement failed" }, { status: 402 });
+      return Response.json(paidBody, { status: 402 });
     }
     const body = {
       x402Version: 2,
@@ -227,30 +254,57 @@ test("a real SolanaLLMClient post-payment 402 is tagged paid-or-in-doubt, and re
     const client = new SolanaLLMClient({ privateKey: bs58.encode(Keypair.generate().secretKey), maxCostPerCall: 0.01 });
     const raw = client as unknown as { requestWithPaymentRaw: (endpoint: string, body: unknown) => Promise<unknown> };
     const err = await raw.requestWithPaymentRaw("/v1/search", { query: "q" }).then(() => null, (e: unknown) => e);
-    assert.equal(paidSends, 1, "the payment WAS sent");
-    assert.ok(err instanceof PaymentError, String(err));
-    assert.equal((err as Error).name, "PaymentError", "a plain refusal, not a subclass");
-    assert.equal(retryDisposition(err), "paid-or-in-doubt", "the SDK's own verdict");
-
-    const c = classifySdkPaymentError(err);
-    assert.equal(c?.kind, "rejected");
-    assert.equal((c as { inDoubt: boolean }).inDoubt, true);
-    assert.equal(isSdkPaymentInDoubt(err), true);
-    assert.equal(settlementOnThrow(err, { rail: "wallet", estimateUsd: 0.05 }), "unknown", "book it, never fall back");
-    assert.equal(settlementOnThrow(wrapped(err), { rail: "wallet", estimateUsd: 0.05, transparentPayment: true }), "unknown");
-    const text = sdkPaymentErrorText(err)!;
-    assert.match(text, /MAY have gone through/);
-    assert.match(text, /insufficient_funds/);
-    assert.match(text, /Do not retry/);
-    const { isDefiniteFundRejection } = await import("../src/utils/polymarket/fund.js");
-    assert.equal(isDefiniteFundRejection(err), false);
-
-    // Untagged — the same class and message with no disposition — stays "none".
-    const plain = new PaymentError((err as Error).message);
-    assert.equal(isSdkPaymentInDoubt(plain), false);
-    assert.equal(settlementOnThrow(plain, { rail: "wallet", estimateUsd: 0.05 }), "none");
-    assert.equal(sdkPaymentErrorText(plain), null);
+    return { err, paidSends };
   } finally {
     globalThis.fetch = saved;
+  }
+}
+
+test("Solana SETTLE-phase refusal (real SolanaLLMClient, real gateway body): tagged and in doubt everywhere", async () => {
+  const { err, paidSends } = await solanaPaidRefusal(SOL_SETTLE_FAILED);
+  assert.equal(paidSends, 1, "the payment WAS sent");
+  assert.ok(err instanceof PaymentError, String(err));
+  assert.equal((err as Error).name, "PaymentError", "a plain refusal, not a subclass");
+  assert.equal(retryDisposition(err), "paid-or-in-doubt", "the SDK's own verdict");
+
+  const c = classifySdkPaymentError(err);
+  assert.equal(c?.kind, "rejected");
+  assert.equal((c as { inDoubt: boolean }).inDoubt, true);
+  assert.equal(isSdkPaymentInDoubt(err), true);
+  assert.equal(settlementOnThrow(err, { rail: "wallet", estimateUsd: 0.05 }), "unknown", "book it, never fall back");
+  assert.equal(settlementOnThrow(wrapped(err), { rail: "wallet", estimateUsd: 0.05, transparentPayment: true }), "unknown");
+  const text = sdkPaymentErrorText(err)!;
+  assert.match(text, /MAY have gone through/);
+  assert.match(text, /settlement failed/i);
+  assert.match(text, /Do not retry/);
+  const { isDefiniteFundRejection } = await import("../src/utils/polymarket/fund.js");
+  assert.equal(isDefiniteFundRejection(err), false);
+
+  // Untagged — the same class and message with no disposition — stays "none".
+  const plain = new PaymentError((err as Error).message);
+  assert.equal(isSdkPaymentInDoubt(plain), false);
+  assert.equal(settlementOnThrow(plain, { rail: "wallet", estimateUsd: 0.05 }), "none");
+  assert.equal(sdkPaymentErrorText(plain), null);
+});
+
+test("Solana VERIFY-phase refusal — an unfunded wallet: tagged by the SDK, but nothing was broadcast, so not in doubt", async () => {
+  const { formatThrown } = await import("../src/utils/errors.js");
+  const { isDefiniteFundRejection } = await import("../src/utils/polymarket/fund.js");
+  for (const body of [SOL_VERIFY_UNFUNDED, SOL_VERIFY_GENERIC]) {
+    const { err, paidSends } = await solanaPaidRefusal(body);
+    assert.equal(paidSends, 1);
+    assert.ok(err instanceof PaymentError, String(err));
+    assert.equal(retryDisposition(err), "paid-or-in-doubt", "the SDK tags it — which is why the tag alone cannot decide");
+    const c = classifySdkPaymentError(err);
+    assert.equal(c?.kind, "rejected");
+    assert.equal((c as { inDoubt: boolean }).inDoubt, false, body.message);
+    assert.equal(isSdkPaymentInDoubt(err), false);
+    assert.equal(settlementOnThrow(err, { rail: "wallet", estimateUsd: 0.05 }), "none", "nothing to book, and a fallback model may run");
+    assert.equal(settlementOnThrow(wrapped(err), { rail: "wallet", estimateUsd: 0.05, transparentPayment: true }), "none");
+    assert.equal(sdkPaymentErrorText(err), null, "the plain rejection keeps formatError's funding reading");
+    const out = formatThrown(err);
+    assert.match(out, /Fund the wallet|needs funding/, out);
+    assert.doesNotMatch(out, /MAY have/, out);
+    assert.equal(isDefiniteFundRejection(err), true);
   }
 });
