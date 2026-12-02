@@ -387,7 +387,10 @@ const GW_BUFFER = 1.2; // estimateInputTokens' safety buffer
 const GW_MESSAGE_OVERHEAD = 10; // estimateInputTokens, per message
 const GW_IMAGE_PLACEHOLDER_CHARS = 2500; // completions route.ts, per image_url
 const GW_IMAGE_QUOTE_TOKENS = 1000; // quote-input-coverage.ts IMAGE_QUOTE_TOKENS
-const GW_PLATFORM_FEE_FACTOR = 1.05; // chat-quote.ts CHAT_PLATFORM_FEE_FACTOR
+// chat-quote.ts CHAT_PLATFORM_FEE_FACTOR: 1.05 from 2026-11-18, 1 since 2026-11-30
+// (blockrun 87192b87, PF-10). verify:prices 2026-12-02 matches this model:
+// messages claude-opus-5 + 4 URL images quoted $0.050865 live on Base.
+const GW_PLATFORM_FEE_FACTOR = 1;
 const GW_MIN_PAYMENT_USD = 0.001;
 
 function gwEstimateInputTokens(messages: Array<{ role: string; content: string }>): number {

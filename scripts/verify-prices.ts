@@ -52,6 +52,8 @@ import { estimateChatCost, promptQuoteChars } from "../src/tools/chat.js";
 import { anthropicCallCost } from "../src/tools/chat-anthropic.js";
 import { estimateVideoCost } from "../src/tools/video.js";
 import { MARKETS_PRICE_USD } from "../src/tools/markets.js";
+import { musicCost } from "../src/tools/music.js";
+import { soundEffectCost, speechCost } from "../src/tools/speech.js";
 import { withTxFee } from "../src/utils/tx-fee.js";
 import {
   CACHE_WRITE_QUOTED_PRICE_PER_MTOKEN,
@@ -206,12 +208,22 @@ const PROBES: Probe[] = [
     label: `image nano-pro ${size}`,
     path: "images/generations",
     body: { model: "google/nano-banana-pro", prompt: "a cube", size },
-    expected: estimateImageCost("google/nano-banana-pro", size),
+    expected: estimateImageCost("google/nano-banana-pro", size), arcExpected: estimateImageCost("google/nano-banana-pro", size, "arc"),
   }))),
-  { label: "image gpt-image-2 1024", path: "images/generations", body: { model: "openai/gpt-image-2", prompt: "a cube", size: "1024x1024" }, expected: estimateImageCost("openai/gpt-image-2", "1024x1024") },
+  // Audio (added 2026-12-02 with the 5% markup removal): these three manual-402
+  // routes were never probed here, and music had been reserving $0.1595
+  // against a $0.20 charge on every rail. Speech is priced from the input, so
+  // pin a length on each per-character model and on Seed Audio's per-second rate.
+  { label: "speech flash-v2.5 1k chars", path: "audio/speech", body: { model: "elevenlabs/flash-v2.5", input: "x".repeat(1000), voice: "sarah", response_format: "mp3" }, expected: speechCost("elevenlabs/flash-v2.5", "x".repeat(1000)), arcExpected: speechCost("elevenlabs/flash-v2.5", "x".repeat(1000), "arc") },
+  { label: "speech multilingual-v2 5k chars", path: "audio/speech", body: { model: "elevenlabs/multilingual-v2", input: "x".repeat(5000), voice: "sarah", response_format: "mp3" }, expected: speechCost("elevenlabs/multilingual-v2", "x".repeat(5000)), arcExpected: speechCost("elevenlabs/multilingual-v2", "x".repeat(5000), "arc") },
+  { label: "speech v3 short (floor)", path: "audio/speech", body: { model: "elevenlabs/v3", input: "hello", voice: "sarah", response_format: "mp3" }, expected: speechCost("elevenlabs/v3", "hello"), arcExpected: speechCost("elevenlabs/v3", "hello", "arc") },
+  { label: "speech seed-audio 1k chars", path: "audio/speech", body: { model: "bytedance/seed-audio-1.0", input: "x".repeat(1000), response_format: "mp3" }, expected: speechCost("bytedance/seed-audio-1.0", "x".repeat(1000)), arcExpected: speechCost("bytedance/seed-audio-1.0", "x".repeat(1000), "arc") },
+  { label: "sound effect", path: "audio/sound-effects", body: { model: "elevenlabs/sound-effects", text: "rain on a tin roof", response_format: "mp3" }, expected: soundEffectCost(), arcExpected: soundEffectCost("arc") },
+  { label: "music minimax-2.5+", path: "audio/generations", body: { model: "minimax/music-2.5+", prompt: "lofi", instrumental: true }, expected: musicCost("base"), arcExpected: musicCost("arc") },
+  { label: "image gpt-image-2 1024", path: "images/generations", body: { model: "openai/gpt-image-2", prompt: "a cube", size: "1024x1024" }, expected: estimateImageCost("openai/gpt-image-2", "1024x1024"), arcExpected: estimateImageCost("openai/gpt-image-2", "1024x1024", "arc") },
   // nano-banana-2 is 1024-only upstream (the gateway 400s any other size), so a
   // single probe covers its whole price surface.
-  { label: "image nano-banana-2 1024", path: "images/generations", body: { model: "google/nano-banana-2", prompt: "a cube", size: "1024x1024" }, expected: estimateImageCost("google/nano-banana-2", "1024x1024") },
+  { label: "image nano-banana-2 1024", path: "images/generations", body: { model: "google/nano-banana-2", prompt: "a cube", size: "1024x1024" }, expected: estimateImageCost("google/nano-banana-2", "1024x1024"), arcExpected: estimateImageCost("google/nano-banana-2", "1024x1024", "arc") },
   // Added 2026-11-24 with their rows. Same shape as nano-banana-2: 1024-only
   // (every other size is a 400 before any payment), so one probe each is the
   // whole price surface. Edits quote the same figure on /images/image2image.
@@ -219,7 +231,7 @@ const PROBES: Probe[] = [
     label: `image ${model.slice(model.indexOf("/") + 1)} 1024`,
     path: "images/generations",
     body: { model, prompt: "a cube", size: "1024x1024" },
-    expected: estimateImageCost(model, "1024x1024"),
+    expected: estimateImageCost(model, "1024x1024"), arcExpected: estimateImageCost(model, "1024x1024", "arc"),
   })),
   // Added 2026-10-20 with their rows: the 2.5 pair at both size tiers (flat
   // across quality, $0.28 / $0.56), Grok Imagine 2.0, and the Pro row that
@@ -235,7 +247,7 @@ const PROBES: Probe[] = [
     label: `image ${model.slice(model.indexOf("/") + 1)} ${size}`,
     path: "images/generations",
     body: { model, prompt: "a cube", size },
-    expected: estimateImageCost(model, size),
+    expected: estimateImageCost(model, size), arcExpected: estimateImageCost(model, size, "arc"),
   })),
   // Seedream's tier is keyed on min(w,h), not max: 2048x1024 must bill BASE
   // while 2048x2048 bills the large tier. Pin the boundary from both sides.
@@ -243,7 +255,7 @@ const PROBES: Probe[] = [
     label: `image seedream-5-pro ${size}`,
     path: "images/generations",
     body: { model: "bytedance/seedream-5-pro", prompt: "a cube", size },
-    expected: estimateImageCost("bytedance/seedream-5-pro", size),
+    expected: estimateImageCost("bytedance/seedream-5-pro", size), arcExpected: estimateImageCost("bytedance/seedream-5-pro", size, "arc"),
   }))),
 
   // Video: the single most expensive call the MCP can make, and until 0.38.0 the
@@ -314,6 +326,7 @@ const PROBES: Probe[] = [
       ...(resolution ? { resolution } : {}),
     },
     expected: estimateVideoCost(model, seconds, resolution),
+    arcExpected: estimateVideoCost(model, seconds, resolution, {}, "arc"),
   })),
 
   // Exa: priced PER URL. The gateway ignores the query string when routing, so

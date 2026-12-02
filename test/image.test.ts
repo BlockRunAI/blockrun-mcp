@@ -128,18 +128,21 @@ test("materializeImageUrl maps image/jpeg data URIs to a .jpg file", async () =>
   assert.match(out, /\.jpg$/);
 });
 
-// Live Base 402 quotes, unpaid probes 2026-10-20 (npm run verify:prices). The
-// reserve keeps the repo-wide $0.002 fee above the gateway's current $0.001,
-// so each sits one fee-gap above the charge — never below it. Pro was reserved
-// at $0.07 (0.0755) until this refresh: 41% over the live charge.
-// Pro re-probed 2026-11-05 after the gateway moved it to 2.0 at medium ($0.06).
+// Live Base 402 quotes, unpaid probes (npm run verify:prices). The reserve
+// keeps the repo-wide $0.002 fee above the gateway's current $0.001, so each
+// sits one fee-gap above the charge — never below it. Pro was reserved at
+// $0.07 (0.0755) until the 2026-10-20 refresh: 41% over the live charge; it was
+// re-probed 2026-11-05 after the gateway moved it to 2.0 at medium ($0.06).
+// Re-probed 2026-12-02 after the gateway removed the 5% media markup on Base
+// and Solana (blockrun 87192b87): flare/sunburst $0.295001 -> $0.281, Pro
+// $0.064 -> $0.061.
 const IMAGE_LIVE: Array<[string, string, number]> = [
-  ["openai/gpt-image-2.5-flare", "1024x1024", 0.295001],
-  ["openai/gpt-image-2.5-flare", "1536x1024", 0.589001],
-  ["openai/gpt-image-2.5-sunburst", "1024x1024", 0.295001],
-  ["openai/gpt-image-2.5-sunburst", "1024x1536", 0.589001],
-  ["xai/grok-imagine-image-2.0", "1024x1024", 0.043],
-  ["xai/grok-imagine-image-pro", "1024x1024", 0.064],
+  ["openai/gpt-image-2.5-flare", "1024x1024", 0.281],
+  ["openai/gpt-image-2.5-flare", "1536x1024", 0.561],
+  ["openai/gpt-image-2.5-sunburst", "1024x1024", 0.281],
+  ["openai/gpt-image-2.5-sunburst", "1024x1536", 0.561],
+  ["xai/grok-imagine-image-2.0", "1024x1024", 0.041],
+  ["xai/grok-imagine-image-pro", "1024x1024", 0.061],
 ];
 
 test("estimateCost covers the 2026-10-20 image rows without over-reserving", () => {

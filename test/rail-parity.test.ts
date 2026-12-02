@@ -177,7 +177,7 @@ mock.module("@blockrun/llm", {
 });
 
 const { registerVideoTool, estimateVideoCost } = await import("../src/tools/video.js");
-const { registerMusicTool } = await import("../src/tools/music.js");
+const { registerMusicTool, musicCost } = await import("../src/tools/music.js");
 const { registerSpeechTool, speechCost } = await import("../src/tools/speech.js");
 const { registerImageTool, estimateCost: estimateImageCost } = await import("../src/tools/image.js");
 const { registerRealfaceTool } = await import("../src/tools/realface.js");
@@ -213,7 +213,15 @@ const ROWS: Array<{
   name: string;
   register: Register;
   args: Record<string, unknown>;
+  /** What the gate reserves on Base and Solana. */
   reserve: number;
+  /**
+   * What it reserves on the account rail. Media differs there since
+   * 2026-11-30: Base and Solana dropped the 5% media markup (blockrun
+   * 87192b87) and the account rail did not (utils/media-markup.ts); music's
+   * $0.20 wallet price is $0.1575 on the account rail (tools/music.ts).
+   */
+  accountReserve: number;
   /** The Base wire after the paid request has been sent and dropped. */
   base: () => Array<() => unknown>;
   /** What Base books on that give-up. */
@@ -226,6 +234,7 @@ const ROWS: Array<{
     register: registerVideoTool,
     args: { prompt: "a cube", model: "bytedance/seedance-2.0", duration_seconds: 5 },
     reserve: estimateVideoCost("bytedance/seedance-2.0", 5),
+    accountReserve: estimateVideoCost("bytedance/seedance-2.0", 5, undefined, {}, "account"),
     // Base video settles on a completed poll; the paid request that can be
     // outstanding is the poll. Submit answers, the poll drops, the deadline
     // passes.
@@ -237,11 +246,12 @@ const ROWS: Array<{
     name: "music",
     register: registerMusicTool,
     args: { prompt: "lofi beat", instrumental: true, model: "minimax/music-2.5+" },
-    reserve: withTxFee(0.1575),
+    reserve: musicCost("base"),
+    accountReserve: musicCost("account"),
     // Music can settle inline on the submit itself, so a dropped submit is
     // the outstanding paid request.
     base: () => [resp402, () => { throw abortError(); }],
-    baseBooks: withTxFee(0.1575),
+    baseBooks: musicCost("base"),
     baseSays: /MAY have gone through/,
   },
   {
@@ -249,6 +259,7 @@ const ROWS: Array<{
     register: registerSpeechTool,
     args: { action: "speak", input: "x".repeat(1000), model: "elevenlabs/flash-v2.5", response_format: "mp3" },
     reserve: speechCost("elevenlabs/flash-v2.5", "x".repeat(1000)),
+    accountReserve: speechCost("elevenlabs/flash-v2.5", "x".repeat(1000), "account"),
     base: () => [resp402, () => { throw abortError(); }],
     baseBooks: speechCost("elevenlabs/flash-v2.5", "x".repeat(1000)),
     baseSays: /MAY have gone through/,
@@ -258,12 +269,15 @@ const ROWS: Array<{
     register: registerImageTool,
     args: { prompt: "a red cube", model: "zai/cogview-4", size: "1024x1024" },
     reserve: estimateImageCost("zai/cogview-4", "1024x1024"),
+    accountReserve: estimateImageCost("zai/cogview-4", "1024x1024", "account"),
     // The SDK owns Base's 402: the only wire is the SDK call, scripted via
     // imageSdk below. No fetch is expected.
     base: () => [],
     // No quote is visible on this rail, so the give-up books what the ledger
-    // would have booked on success: the observed charge, not the reserve.
-    baseBooks: 0.016751,
+    // would have booked on success: the observed charge, not the reserve —
+    // $0.015 + $0.001 = $0.016, the live Base quote on 2026-12-02 (it was
+    // $0.016751 with the 5% markup).
+    baseBooks: 0.016,
     baseSays: /MAY have gone through/,
   },
   {
@@ -271,6 +285,7 @@ const ROWS: Array<{
     register: registerRealfaceTool,
     args: { action: "portrait", name: "Ada", image_url: "https://ok.example.com/ada.png" },
     reserve: withTxFee(0.01),
+    accountReserve: withTxFee(0.01),
     base: () => [resp402, () => { throw abortError(); }],
     baseBooks: withTxFee(0.01),
     baseSays: /MAY have gone through/,
@@ -329,7 +344,7 @@ for (const row of ROWS) {
     const { call, budget } = harness(row.register);
     const res = await call(row.args);
     assert.equal(paymentsSigned, 0, "nothing is signed on the account rail");
-    assertBooked(res, budget, row.reserve, /MAY have (gone through|settled|been accepted)/, `${row.name}/account`);
+    assertBooked(res, budget, row.accountReserve, /MAY have (gone through|settled|been accepted)/, `${row.name}/account`);
     assert.equal(script.length, 0, "every scripted response was consumed");
   });
 }
@@ -441,7 +456,7 @@ for (const row of ROWS) {
     script = [edge504];
     const { call, budget } = harness(row.register);
     const res = await call(row.args);
-    assertBooked(res, budget, row.reserve, /MAY have (gone through|settled|been accepted)/, `${row.name}/account/504`);
+    assertBooked(res, budget, row.accountReserve, /MAY have (gone through|settled|been accepted)/, `${row.name}/account/504`);
   });
 }
 
@@ -510,7 +525,7 @@ for (const row of ROWS) {
   });
   test(`${row.name} on the account rail: a settled 200 books the cost header exactly once`, async () => {
     rail = "account";
-    const settled = row.reserve - 0.001; // the account rail bills the base, no tx fee
+    const settled = row.accountReserve - 0.001; // the account rail bills the base, no tx fee
     script = [() => ({ status: 200, ok: true, headers: headers({ "x-blockrun-cost-usd": settled.toFixed(6), "x-payment-receipt": "credit:1" }), json: async () => happy.body })];
     const { call, budget } = harness(row.register);
     const res = await call(row.args);

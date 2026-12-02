@@ -4,10 +4,11 @@
 // Audio), sound effects, and free voice discovery. Mirrors the music.ts
 // three-rail pattern: account API key, Solana wallet, Base wallet.
 //
-// Pricing mirrors the server exactly. ElevenLabs: (chars / 1000) × rate × 1.05
-// margin, minimum $0.001 per request; sound effects flat $0.05 × 1.05 =
-// $0.0525. Seed Audio bills per estimated output second instead — see
-// SEED_AUDIO. Price is deterministic from input length, so the budget
+// Pricing mirrors the server exactly. ElevenLabs: (chars / 1000) × rate × the
+// rail's media markup (none on Base/Solana since 2026-11-30, 5% still on Arc —
+// utils/media-markup.ts), minimum $0.001 per request; sound effects flat $0.05
+// × the same markup. Seed Audio bills per estimated output second instead —
+// see SEED_AUDIO. Price is deterministic from input length, so the budget
 // pre-check records the same amount the server settles.
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -22,6 +23,8 @@ import { fetchWithTimeout } from "../utils/http.js";
 import { sendPaid, settleGiveUp, trackPaidRequest } from "../utils/in-flight.js";
 import type { BudgetState } from "../types.js";
 import type { Preflight } from "../utils/preflight.js";
+import { mediaMarkup } from "../utils/media-markup.js";
+import { activeRail } from "../utils/rail.js";
 import { getApiBase, getChain, getOrCreateWalletKey } from "../utils/wallet.js";
 import { apiAuthHeaders, isApiKeyMode } from "../utils/auth.js";
 import { apiKeyPost } from "../utils/api-key-call.js";
@@ -43,13 +46,20 @@ import {
 // recorded. 180s covers the 120s ceiling with margin.
 const SPEECH_TIMEOUT = 180_000;
 const VOICES_TIMEOUT = 15_000;
-const MARGIN = 1.05; // 5% platform fee, baked into the server's quoted price
 const MIN_PAYMENT_USD = 0.001;
-// withTxFee: the sweep that fixed speechCost() four lines below skipped this
-// constant. Live-verified: audio/sound-effects charges 54501 micro ($0.054501)
-// against a $0.0525 reserve. withTxFee ceils, matching the server — a plain
-// round would land on $0.054500, one micro short.
-const SOUND_EFFECT_COST = withTxFee(0.05 * MARGIN);
+const SOUND_EFFECT_BASE_USD = 0.05;
+// withTxFee: the sweep that fixed speechCost() four lines below once skipped
+// this. withTxFee ceils, matching the server — with the 5% markup a plain
+// round landed one micro short (0.05 x 1.05 = 0.05250000000000001).
+//
+// The markup is per RAIL since 2026-11-30 (blockrun 87192b87, PF-11): Base and
+// Solana quote $0.05 + their fee (unpaid 402s 2026-12-02: 51000 / 50000 micro),
+// Arc still $0.0525 + $0.001 (53500). See utils/media-markup.ts.
+export function soundEffectCost(rail?: string): number {
+  return withTxFee(SOUND_EFFECT_BASE_USD * mediaMarkup(rail));
+}
+/** The Base / Solana sound-effect reserve. */
+export const SOUND_EFFECT_COST = soundEffectCost();
 
 // Per-model $/1k chars and max input — mirrors SPEECH_MODELS in the gateway.
 const SPEECH_MODELS: Record<string, { pricePer1kChars: number; maxInputChars: number }> = {
@@ -60,7 +70,9 @@ const SPEECH_MODELS: Record<string, { pricePer1kChars: number; maxInputChars: nu
   // Display-only $/1k for seed-audio: it actually bills by ESTIMATED OUTPUT
   // SECONDS — see SEED_AUDIO below. This entry exists so the maxInputChars
   // check and the `?? flash` fallback lookup treat it like any other model.
-  "bytedance/seed-audio-1.0": { pricePer1kChars: 0.3, maxInputChars: 3_000 },
+  // 0.315 since 2026-11-30 (PF-12): the gateway republished it so /v1/models'
+  // per-1k figure still matches the unchanged $0.003/sec quote.
+  "bytedance/seed-audio-1.0": { pricePer1kChars: 0.315, maxInputChars: 3_000 },
 };
 
 // bytedance/seed-audio-1.0 (added 2026-08-12) is priced per SECOND of output,
@@ -68,8 +80,9 @@ const SPEECH_MODELS: Record<string, { pricePer1kChars: number; maxInputChars: nu
 // + cjkChars x 0.225, capped at 120s of output, x $0.003/sec. Mirrors
 // estimateSpeechSeconds()/calculateSpeechPrice() in the gateway EXACTLY,
 // including two deliberate asymmetries vs the ElevenLabs formula:
-//   - the $0.003/sec rate is FINAL RETAIL — the gateway does NOT apply the 5%
-//     margin on top, so neither do we (MARGIN would over-reserve 5%);
+//   - the $0.003/sec rate is FINAL RETAIL — the gateway never applied a
+//     media markup on top (it kept the price through the 2026-11-30 removal,
+//     PF-12), so neither do we, on any rail;
 //   - CJK codepoints speak slower per character (~4.7 vs ~10 chars/sec
 //     measured on Seed Audio), so a CJK prompt quotes ~2x its Latin length.
 // The 402's quoted amount still wins for billing; this only feeds the gate.
@@ -97,7 +110,7 @@ const VOICE_ALIASES: Array<{ alias: string; description: string }> = [
   { alias: "harry", description: "Fierce warrior" },
 ];
 
-export function speechCost(model: string, input: string): number {
+export function speechCost(model: string, input: string, rail?: string): number {
   if (model === SEED_AUDIO.model) {
     const cjkCount = (input.match(CJK_RE) || []).length;
     const estSeconds = Math.min(
@@ -107,7 +120,7 @@ export function speechCost(model: string, input: string): number {
     return withTxFee(Math.max(estSeconds * SEED_AUDIO.pricePerSecond, MIN_PAYMENT_USD));
   }
   const m = SPEECH_MODELS[model];
-  const raw = (input.length / 1000) * (m?.pricePer1kChars ?? 0.05) * MARGIN;
+  const raw = (input.length / 1000) * (m?.pricePer1kChars ?? 0.05) * mediaMarkup(rail);
   // MIN_PAYMENT_USD mirrors the server's BASE floor, not its charge: the gateway
   // adds a flat $0.002 tx fee on top, and its own route says so —
   // "Price = (characters / 1000) x model rate, minimum $0.003/request"
@@ -125,7 +138,7 @@ export function speechPreflight(args: {
   action: "speak" | "sound_effect";
   input?: string;
   model: string;
-}): Preflight<{ input: string }> {
+}, rail?: string): Preflight<{ input: string }> {
   const { action, input, model } = args;
   if (!input?.trim()) {
     return { ok: false, reason: `'input' is required for action:"${action}" — the text to ${action === "speak" ? "synthesize" : "describe the sound effect"}.` };
@@ -134,7 +147,7 @@ export function speechPreflight(args: {
     if (input.length > 1000) {
       return { ok: false, reason: `Sound effect description too long: ${input.length} characters (max 1000).` };
     }
-    return { ok: true, usd: SOUND_EFFECT_COST, input };
+    return { ok: true, usd: soundEffectCost(rail), input };
   }
   // Defensive default — the MCP SDK applies the zod default, but a
   // direct caller may omit model.
@@ -142,7 +155,7 @@ export function speechPreflight(args: {
   if (input.length > modelInfo.maxInputChars) {
     return { ok: false, reason: `Input too long: ${input.length.toLocaleString("en-US")} characters (max ${modelInfo.maxInputChars.toLocaleString("en-US")} for ${model}). Split the text or use elevenlabs/flash-v2.5 (40k max).` };
   }
-  return { ok: true, usd: speechCost(model, input), input };
+  return { ok: true, usd: speechCost(model, input, rail), input };
 }
 
 export function registerSpeechTool(server: McpServer, budget: BudgetState): void {
@@ -212,7 +225,7 @@ Returns a hosted audio URL — download immediately if you need to keep the file
         // "Base only" refusal this tool carried was stale, not protective.
 
         // The input checks and the reserve, shared with blockrun_quote.
-        const pre = speechPreflight({ action, input, model });
+        const pre = speechPreflight({ action, input, model }, activeRail());
         if (!pre.ok) {
           return { content: [{ type: "text", text: formatError(pre.reason) }], isError: true };
         }

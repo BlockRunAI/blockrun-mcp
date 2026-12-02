@@ -111,7 +111,7 @@ const clip = (extra: Record<string, string> = {}) => () => ({
 });
 const INPUT = "x".repeat(1000);
 const SPEAK = { action: "speak", input: INPUT, model: "elevenlabs/flash-v2.5", response_format: "mp3" };
-const ESTIMATE = speechCost("elevenlabs/flash-v2.5", INPUT); // $0.0545
+const ESTIMATE = speechCost("elevenlabs/flash-v2.5", INPUT); // $0.052001 on Base/Solana since 2026-11-30
 
 beforeEach(() => { script = []; paymentsSigned = 0; rail = "base"; quotedAmount = "54500"; });
 afterEach(() => { assert.equal(script.length, 0, "unconsumed scripted responses"); });
@@ -223,7 +223,9 @@ test("account rail: the settled cost header is booked, and its absence books the
   const noHeader = makeHarness();
   const res2 = await noHeader.call(SPEAK);
   assert.notEqual(res2.isError, true, text(res2));
-  assert.ok(near(noHeader.budget.spent, ESTIMATE), `spent=${noHeader.budget.spent}`);
+  // The account rail's own estimate: it kept the 5% media markup through the
+  // 2026-11-30 removal on Base/Solana (its settled $0.0525 above carries it).
+  assert.ok(near(noHeader.budget.spent, speechCost("elevenlabs/flash-v2.5", INPUT, "account")), `spent=${noHeader.budget.spent}`);
   assert.match(text(res2), /estimated/);
 });
 

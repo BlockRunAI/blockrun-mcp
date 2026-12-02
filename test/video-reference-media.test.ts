@@ -94,6 +94,12 @@ mock.module("../src/utils/confirm-spend.js", {
 
 const { registerVideoTool, estimateVideoCost, referenceCeilingSeconds } = await import("../src/tools/video.js");
 
+// Reference media is served ONLY on the account rail, and that rail kept the
+// 5% media markup through the 2026-11-30 removal on Base and Solana (its
+// enterprise margin was out of scope — utils/media-markup.ts). Every unit
+// figure below is therefore the account-rail reserve; the handler tests reach
+// the same number through activeRail() === "account".
+
 function makeHarnessWithConfig() {
   let config: any;
   const server = {
@@ -162,7 +168,7 @@ const REFERENCE_CHARGE: Array<[string, number, number, number, string | undefine
 
 test("the reserve covers the gateway's per-reference-second charge on every probed combination", () => {
   for (const [model, seconds, videos, audios, resolution, charged] of REFERENCE_CHARGE) {
-    const reserved = estimateVideoCost(model, seconds, resolution, { videos, audios });
+    const reserved = estimateVideoCost(model, seconds, resolution, { videos, audios }, "account");
     assert.ok(reserved >= charged, `${model} ${seconds}s v${videos}/a${audios} ${resolution}: reserved ${reserved} < charged ${charged}`);
     // ...and only by the known transaction-fee gap, so the ceiling assumption
     // cannot hide a stale rate behind a generous cushion.
@@ -186,8 +192,8 @@ test("the reference-clip ceiling is per model: 15.2s on the 2.0 family, 30.2s on
 
 test("a seedance-2.5 reference clip is reserved at the 30.2s ceiling, not 2.0's 15.2s", () => {
   const m = "bytedance/seedance-2.5";
-  const plain = estimateVideoCost(m, 5, "720p");
-  const oneVideo = estimateVideoCost(m, 5, "720p", { videos: 1 });
+  const plain = estimateVideoCost(m, 5, "720p", {}, "account");
+  const oneVideo = estimateVideoCost(m, 5, "720p", { videos: 1 }, "account");
   // 30.2s x 21,600 tok/s x $13.8565/M x 1.05 margin = $9.4908 for the clip
   // alone; (5s x 21,690 + 30.2s x 21,600) x the same = $11.0687 in all.
   assert.ok(Math.abs(oneVideo - 11.068690) < 0.0021, `2.5 + one clip reserves ${oneVideo}, expected ~$11.07`);
@@ -196,19 +202,19 @@ test("a seedance-2.5 reference clip is reserved at the 30.2s ceiling, not 2.0's 
   // measured 2026-09-25): $11.0058. The reserve must never fall below it.
   assert.ok(oneVideo >= 11.005837, `reserve ${oneVideo} below the gateway's 30s charge`);
   // Audio is 0.3x video at the SAME per-model ceiling.
-  const oneAudio = estimateVideoCost(m, 5, "720p", { audios: 1 }) - plain;
+  const oneAudio = estimateVideoCost(m, 5, "720p", { audios: 1 }, "account") - plain;
   assert.ok(Math.abs(oneAudio / (oneVideo - plain) - 0.3) < 1e-6, `audio factor on 2.5 is ${oneAudio / (oneVideo - plain)}`);
   // Per reference second the two tiers differ only by their token price, so
   // after dividing that out the 2.5 clip is exactly 30.2/15.2 of a 2.0 clip.
-  const clip20 = estimateVideoCost("bytedance/seedance-2.0", 5, "720p", { videos: 1 }) - estimateVideoCost("bytedance/seedance-2.0", 5, "720p");
+  const clip20 = estimateVideoCost("bytedance/seedance-2.0", 5, "720p", { videos: 1 }, "account") - estimateVideoCost("bytedance/seedance-2.0", 5, "720p", {}, "account");
   const secondsRatio = ((oneVideo - plain) / 13.8565) / (clip20 / 9.9715);
   assert.ok(Math.abs(secondsRatio - 30.2 / 15.2) < 1e-4, `2.5 clip is ${secondsRatio}x a 2.0 clip's seconds, expected ${30.2 / 15.2}`);
 });
 
 test("references on a token-priced model with no clip ceiling (1.5-pro) throw, never borrow another model's", () => {
-  assert.throws(() => estimateVideoCost("bytedance/seedance-1.5-pro", 5, "720p", { videos: 1 }), /no reference-clip ceiling/);
-  assert.throws(() => estimateVideoCost("bytedance/seedance-1.5-pro", 5, "720p", { audios: 1 }), /no reference-clip ceiling/);
-  assert.ok(estimateVideoCost("bytedance/seedance-1.5-pro", 5, "720p") > 0, "1.5-pro without references still prices");
+  assert.throws(() => estimateVideoCost("bytedance/seedance-1.5-pro", 5, "720p", { videos: 1 }, "account"), /no reference-clip ceiling/);
+  assert.throws(() => estimateVideoCost("bytedance/seedance-1.5-pro", 5, "720p", { audios: 1 }, "account"), /no reference-clip ceiling/);
+  assert.ok(estimateVideoCost("bytedance/seedance-1.5-pro", 5, "720p", {}, "account") > 0, "1.5-pro without references still prices");
 });
 
 test("a reference clip costs the same whatever the OUTPUT length — the bug the count-based term had", () => {
@@ -218,7 +224,7 @@ test("a reference clip costs the same whatever the OUTPUT length — the bug the
   // is quoted at the ceiling and is flat across output durations.
   const m = "bytedance/seedance-2.0";
   const deltas = [4, 5, 10, 15].map(sec =>
-    estimateVideoCost(m, sec, "720p", { videos: 1 }) - estimateVideoCost(m, sec, "720p"));
+    estimateVideoCost(m, sec, "720p", { videos: 1 }, "account") - estimateVideoCost(m, sec, "720p", {}, "account"));
   for (const d of deltas) {
     assert.ok(Math.abs(d - deltas[0]) < 1e-6, `reference surcharge moved with output duration: ${deltas.join(", ")}`);
   }
@@ -227,25 +233,25 @@ test("a reference clip costs the same whatever the OUTPUT length — the bug the
 
 test("reference counts scale linearly and audio is exactly 0.3 of video", () => {
   const m = "bytedance/seedance-2.0";
-  const plain = estimateVideoCost(m, 5, "720p");
-  const oneVideo = estimateVideoCost(m, 5, "720p", { videos: 1 }) - plain;
-  const oneAudio = estimateVideoCost(m, 5, "720p", { audios: 1 }) - plain;
+  const plain = estimateVideoCost(m, 5, "720p", {}, "account");
+  const oneVideo = estimateVideoCost(m, 5, "720p", { videos: 1 }, "account") - plain;
+  const oneAudio = estimateVideoCost(m, 5, "720p", { audios: 1 }, "account") - plain;
   // Tolerance is a millionth of a dollar, not an epsilon: these are USD deltas
   // that have been through withTxFee's rounding, so exact equality is the wrong
   // question — "the same to well under a cent" is the one that matters.
   assert.ok(Math.abs(oneAudio / oneVideo - 0.3) < 1e-6, `audio factor is ${oneAudio / oneVideo}, not 0.3`);
   for (const n of [2, 3]) {
-    const many = estimateVideoCost(m, 5, "720p", { videos: n }) - plain;
+    const many = estimateVideoCost(m, 5, "720p", { videos: n }, "account") - plain;
     assert.ok(Math.abs(many - n * oneVideo) < 1e-6, `${n} clips is not ${n}x one clip`);
   }
-  assert.equal(estimateVideoCost(m, 5, "720p", {}), plain, "an empty references object must price as no references");
-  assert.equal(estimateVideoCost(m, 5, "720p", { videos: 0, audios: 0 }), plain, "explicit zeros must price as no references");
+  assert.equal(estimateVideoCost(m, 5, "720p", {}, "account"), plain, "an empty references object must price as no references");
+  assert.equal(estimateVideoCost(m, 5, "720p", { videos: 0, audios: 0 }, "account"), plain, "explicit zeros must price as no references");
 });
 
 test("an out-of-range or non-integer reference count throws rather than reserving a guessed rate", () => {
   const m = "bytedance/seedance-2.0";
   for (const bad of [{ videos: 4 }, { audios: 4 }, { videos: -1 }, { audios: -1 }, { videos: 1.5 }, { audios: NaN }]) {
-    assert.throws(() => estimateVideoCost(m, 5, "720p", bad), /Invalid reference counts/, JSON.stringify(bad));
+    assert.throws(() => estimateVideoCost(m, 5, "720p", bad, "account"), /Invalid reference counts/, JSON.stringify(bad));
   }
 });
 
@@ -255,10 +261,10 @@ test("references against a model with no token price throw instead of being sile
   // from the reserve without a word — the exact fail-open the estimator's
   // throw-never-default rule exists to prevent.
   for (const model of ["xai/grok-imagine-video", "xai/grok-imagine-video-1.5"]) {
-    assert.throws(() => estimateVideoCost(model, 8, undefined, { videos: 1 }), /not token-priced/, model);
+    assert.throws(() => estimateVideoCost(model, 8, undefined, { videos: 1 }, "account"), /not token-priced/, model);
   }
   // With no references those models still price normally.
-  assert.ok(estimateVideoCost("xai/grok-imagine-video", 8) > 0);
+  assert.ok(estimateVideoCost("xai/grok-imagine-video", 8, undefined, {}, "account") > 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -339,7 +345,7 @@ test("the account rail reserves the ceiling-priced surcharge before submitting",
     prompt: "t", model: "bytedance/seedance-2.0-mini", duration_seconds: 5,
     reference_videos: [{ url: VID }], reference_image_urls: [IMG],
   };
-  const expected = estimateVideoCost("bytedance/seedance-2.0-mini", 5, undefined, { videos: 1 });
+  const expected = estimateVideoCost("bytedance/seedance-2.0-mini", 5, undefined, { videos: 1 }, "account");
   assert.ok(expected > 1.6, `the ceiling-priced reserve should be ~$1.61, got ${expected}`);
 
   const h = makeHarness();
@@ -359,8 +365,8 @@ test("reference IMAGES carry no surcharge — the gateway prices only clips", as
   // nothing else; reference images only flip the i2v classification, which on
   // Seedance is the same per-second rate. Reserving extra for them would
   // refuse jobs the gateway would have served.
-  const withImages = estimateVideoCost("bytedance/seedance-2.5", 5, "720p", {});
-  const plain = estimateVideoCost("bytedance/seedance-2.5", 5, "720p");
+  const withImages = estimateVideoCost("bytedance/seedance-2.5", 5, "720p", {}, "account");
+  const plain = estimateVideoCost("bytedance/seedance-2.5", 5, "720p", {}, "account");
   assert.equal(withImages, plain);
   const body = await bodySentFor({ prompt: "t", model: "bytedance/seedance-2.5", duration_seconds: 5, reference_image_urls: Array(30).fill(IMG) });
   assert.equal((body.reference_image_urls as string[]).length, 30);
@@ -591,7 +597,7 @@ test("the schema text names 2.5 for reference clips and gives each family its ow
 
 test("the account rail reserves a 2.5 reference job at the 30.2s ceiling before submitting", async () => {
   const args = { prompt: "t", model: "bytedance/seedance-2.5", duration_seconds: 5, reference_videos: [{ url: VID }], reference_image_urls: [IMG] };
-  const expected = estimateVideoCost("bytedance/seedance-2.5", 5, undefined, { videos: 1 });
+  const expected = estimateVideoCost("bytedance/seedance-2.5", 5, undefined, { videos: 1 }, "account");
   const h = makeHarness();
   h.budget.limit = expected - 0.01;
   const res = await h.call(args);

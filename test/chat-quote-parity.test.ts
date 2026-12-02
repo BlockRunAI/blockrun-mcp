@@ -41,10 +41,12 @@ function reserve(rate: { input: number; output: number }, tokens: number, out: n
 // ── Platform fee ──
 
 test("the platform fee mirrors the gateway's CHAT_PLATFORM_FEE_PERCENT", () => {
-  // blockrun src/lib/chat-quote.ts and sol §3.15, both 5 since 2026-11-18.
+  // blockrun src/lib/chat-quote.ts and sol §3.15: 5 from 2026-11-18, 0 since
+  // 2026-11-30 (blockrun 87192b87, PF-10). verify:prices, 2026-12-02: every
+  // paid chat row on Base, Solana and Arc publishes platform_fee_percent 0.
   // Moving this is a re-probe (`npm run verify:prices`), not an edit to match.
-  assert.equal(CHAT_PLATFORM_FEE_PERCENT, 5);
-  assert.equal(CHAT_PLATFORM_FEE_FACTOR, 1.05);
+  assert.equal(CHAT_PLATFORM_FEE_PERCENT, 0);
+  assert.equal(CHAT_PLATFORM_FEE_FACTOR, 1);
 });
 
 test("the reserve multiplies a per-token chat amount by the platform fee", () => {
@@ -52,8 +54,9 @@ test("the reserve multiplies a per-token chat amount by the platform fee", () =>
     const rate = CHAT_PRICE_PER_MTOKEN[id];
     const reserved = estimateChatCost(1024, undefined, id, undefined, 100_000);
     assert.equal(reserved, reserve(rate, 100_000 / GATEWAY_CHARS_PER_TOKEN, 1024), id);
-    // ...and that is strictly above the list-only reserve it replaced.
-    assert.ok(reserved > withTxFee(micro((50_000 / 1e6) * rate.input) + micro((1024 / 1e6) * rate.output)), id);
+    // With the fee at 0 (2026-11-30) that IS the list-only reserve: the
+    // estimator no longer adds the ~5% the gateway stopped charging.
+    assert.equal(reserved, withTxFee(micro((50_000 / 1e6) * rate.input) + micro((1024 / 1e6) * rate.output)), id);
   }
   // Routing tiers too: the fee is on whichever member settles.
   for (const mode of Object.keys(MODEL_TIERS).filter((m) => m !== "free") as Array<keyof typeof MODEL_TIERS>) {
@@ -67,15 +70,15 @@ test("the reserve multiplies a per-token chat amount by the platform fee", () =>
 
 test("the fee applies BEFORE the $0.001 floor, as the gateway's PF-3 orders it", () => {
   // gpt-6-luna ($0.10/$0.50): 8,620 input tokens + the 256-token output floor
-  // is $0.00099 at list — under the floor — and $0.0010395 with the fee, over
-  // it. Fee-then-floor gives the latter; floor-then-fee would give $0.00105;
-  // no fee at all gives the floor.
+  // is $0.00099 at list — under the floor. Fee-then-floor (the gateway's
+  // order) is max(0.00099 x factor, 0.001). At the 2026-11-18 5% that was
+  // $0.0010395; since 2026-11-30 the factor is 1 and it is the floor. The
+  // order is pinned through the factor so a reinstated fee is held to it.
   const luna = CHAT_PRICE_PER_MTOKEN["openai/gpt-6-luna"];
   assert.deepEqual(luna, { input: 0.1, output: 0.5 });
   const reserved = estimateChatCost(1, undefined, "openai/gpt-6-luna", undefined, 8_620 * GATEWAY_CHARS_PER_TOKEN);
-  assert.equal(reserved, withTxFee(0.00099 * CHAT_PLATFORM_FEE_FACTOR));
-  assert.notEqual(reserved, withTxFee(0.001 * CHAT_PLATFORM_FEE_FACTOR));
-  assert.notEqual(reserved, withTxFee(0.001));
+  assert.equal(reserved, withTxFee(Math.max(0.00099 * CHAT_PLATFORM_FEE_FACTOR, 0.001)));
+  assert.equal(reserved, withTxFee(0.001), "no fee: the sub-floor list amount reserves the floor");
   // A call that stays under the floor even with the fee reserves the floor.
   assert.equal(estimateChatCost(1, undefined, "openai/gpt-6-luna", undefined, 2), withTxFee(0.001));
 });
@@ -144,8 +147,9 @@ test("grok-4.7 reserves the 2,000 reasoning tokens the gateway quotes past max_t
   const reserved = estimateChatCost(1024, undefined, "xai/grok-4.7", undefined, 100_000);
   assert.equal(reserved, reserve(grok, 50_000, 1024 + 2000));
   assert.equal(estimateChatCost(1024, undefined, "grok-4.7", undefined, 100_000), reserved, "bare spelling");
-  // Live Base quote for this call, 2026-11-23: $0.120885.
-  assert.ok(reserved >= 0.120885, `reserved ${reserved}`);
+  // Live Base quote for this call (verify:prices, 2026-12-02, no platform fee):
+  // $0.115176 (it was $0.120885 with the 5% fee on 2026-11-23).
+  assert.ok(reserved >= 0.115176, `reserved ${reserved}`);
   // Siblings carry no allowance, and a prototype key resolves to none.
   assert.equal(reasoningAllowanceTokens("xai/grok-4.6"), 0);
   assert.equal(reasoningAllowanceTokens("constructor"), 0);

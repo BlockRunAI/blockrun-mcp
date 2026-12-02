@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Changed — reserves follow the gateway's removal of the 5% fees
+
+On 2026-11-30 the gateway removed the 5% chat platform fee and the 5% media
+markup on Base and Solana (blockrun 87192b87, `specs/2026-11-30-remove-platform-fee.md`).
+`npm run verify:prices` then showed 0 under-reserving routes but 44
+over-reserving ones. Chat, the native `/v1/messages` ledger, images and
+Seedance video were each about 5% high, and the sweep warned that "85 paid
+chat rows publish no platform fee".
+
+- **Chat:** `CHAT_PLATFORM_FEE_PERCENT` is now 0, so the chat reserve and the
+  native Claude ledger price at the vendor's list rate. The fee factor stays
+  in the formula, at 1, so a reinstated fee is a one-number change.
+- **Media markup is per rail.** Images, per-character speech, sound effects
+  and Seedance video drop the 5% on Base and Solana. Two rails keep it:
+  - **Arc** was outside the change. Its unpaid 402s still quote catalog × 1.05,
+    and a reserve without the markup came out short on 33 Arc routes.
+  - **The account rail** prices media with its own enterprise margin, which the
+    change did not touch. Its last reconciled media charges carry 5%.
+  - `utils/media-markup.ts` holds the per-rail factor. The handlers, their
+    preflights and `blockrun_quote` all pass the active rail, so they keep
+    agreeing.
+- **Music was under-reserving on every wallet rail.** It reserved $0.1595, but
+  Base, Solana and Arc all charge $0.20 a track ($0.199 plus Base's $0.001
+  fee), so every wallet track was reserved $0.0405 short. The wallet reserve
+  is now $0.201. The account rail still reserves $0.1595 against its
+  reconciled $0.1575 bill.
+- **Unchanged:** the deliberate $0.001 transaction-fee cushion on the path
+  tools, and Seed Audio's $0.003/sec, which never carried a markup.
+- **New verify:prices probes:** speech, sound effects and music were never
+  probed before. That gap is why the music shortfall went unnoticed.
+- **Aliased models:** `openai/o1` and `google/gemini-3.5-flash` left the chat
+  live-quote table. Base now serves them as GPT-5.4 Mini and Gemini 3.6 Flash
+  respectively. Their own rows still reserve at the original models' rates,
+  which is above what the aliases charge.
+
 ### Added — video and music answer with a job handle instead of blocking
 
 `blockrun_video` polled for up to 9 minutes (Base) or 15 (Solana), and

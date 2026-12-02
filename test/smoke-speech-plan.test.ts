@@ -18,20 +18,22 @@ import { speechCost } from "../src/tools/speech.js";
 test("the speak figure is what speechCost reserves for the exact input the script sends", () => {
   const plan = smokeSpeechPlan();
   assert.equal(plan.speakUsd, speechCost(SPEAK_MODEL, SPEAK_INPUT));
-  // 51 chars @ $0.05/1k x 1.05 = $0.0026775 base, + $0.002 fee, ceiled.
+  // 51 chars @ $0.05/1k = $0.00255 base (no markup on Base since 2026-11-30;
+  // it was x 1.05 = $0.004678 before), + $0.002 fee, ceiled.
   assert.equal(SPEAK_INPUT.length, 51);
-  assert.equal(plan.speakUsd, 0.004678);
+  assert.equal(plan.speakUsd, 0.00455);
 });
 
-test("the sound-effect figure is the live-verified 54501 micro, not the $0.0525 base", () => {
-  // speech-cost.test.ts pins the same number through the tool's own path.
-  assert.equal(SOUND_EFFECT_USD, 0.054501);
-  assert.equal(smokeSpeechPlan().soundEffectUsd, 0.054501);
+test("the sound-effect figure is the tool's own Base reserve, not the $0.05 base", () => {
+  // speech-cost.test.ts pins the same number through the tool's own path:
+  // $0.05 + the $0.002 reserved fee, ceiled (live Base 2026-12-02: $0.051).
+  assert.equal(SOUND_EFFECT_USD, 0.052001);
+  assert.equal(smokeSpeechPlan().soundEffectUsd, 0.052001);
 });
 
 test("the total is the sum, to the micro", () => {
   const plan = smokeSpeechPlan();
-  assert.equal(plan.totalUsd, 0.059179);
+  assert.equal(plan.totalUsd, 0.056551);
   assert.equal(plan.totalUsd, Math.round((plan.speakUsd + plan.soundEffectUsd) * 1e6) / 1e6);
 });
 

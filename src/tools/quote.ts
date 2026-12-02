@@ -34,9 +34,10 @@ import { registeredInputShape } from "../utils/tool-schemas.js";
 import type { Preflight } from "../utils/preflight.js";
 import { ALL_TOOLS, type ToolName } from "../profiles.js";
 import { chatReserveUsd } from "./chat.js";
+import { CHAT_PLATFORM_FEE_PERCENT } from "../utils/constants.js";
 import { isAnthropicModel } from "./chat-anthropic.js";
 import { imagePreflight } from "./image.js";
-import { MUSIC_COST } from "./music.js";
+import { musicCost } from "./music.js";
 import { speechPreflight } from "./speech.js";
 import { videoPreflight } from "./video.js";
 import { realfacePreflight } from "./realface.js";
@@ -145,7 +146,8 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
       billing:
         "The reserve is the worst case this call can settle at: the named model's rate (or the priciest member of the mode's tier), input at 2 chars/token, output at the full max_tokens" +
         (a.thinking && a.model && isAnthropicModel(a.model) ? " plus the thinking budget" : "") +
-        ", the 5% platform fee and a $0.002 transaction fee. " +
+        (CHAT_PLATFORM_FEE_PERCENT > 0 ? `, the ${CHAT_PLATFORM_FEE_PERCENT}% platform fee` : "") +
+        " and a $0.002 transaction fee. " +
         (rail === "account"
           ? "The account rail bills exact token usage after the response, usually well under it."
           : "The wallet rails settle the gateway's quote for the model that answers, usually well under it; a mode's fallback loop never settles twice."),
@@ -157,7 +159,7 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
       ? ["The source image(s) and mask are loaded when the call runs (URL fetch or local file); a load failure is refused before anything is charged."]
       : undefined;
     return fromPreflight(
-      imagePreflight(a as Parameters<typeof imagePreflight>[0]),
+      imagePreflight(a as Parameters<typeof imagePreflight>[0], rail),
       rail === "account"
         ? `${ACCOUNT_BILLING} The reserve carries a $0.002 transaction fee this rail does not charge.`
         : rail === "solana"
@@ -175,7 +177,7 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
     }
     return {
       kind: "priced",
-      usd: MUSIC_COST,
+      usd: musicCost(rail),
       billing:
         rail === "account"
           ? "Billed to your BlockRun credit when the gateway ACCEPTS the job: a job that later fails or outlives the poll budget is still charged (the error names it; claimable ~48h)."
@@ -188,7 +190,7 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
   speech: (a, rail) => {
     if (a.action === "voices") return { kind: "free", why: "Listing voices is free." };
     return fromPreflight(
-      speechPreflight(a as Parameters<typeof speechPreflight>[0]),
+      speechPreflight(a as Parameters<typeof speechPreflight>[0], rail),
       rail === "account"
         ? ACCOUNT_BILLING
         : "Priced from the input (characters, or estimated output seconds on seed-audio); the gateway's 402 quote is checked against max_usd and the budget before signing.",
@@ -196,7 +198,7 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
   },
 
   video: (a, rail) => {
-    const pre = videoPreflight(a as Parameters<typeof videoPreflight>[0]);
+    const pre = videoPreflight(a as Parameters<typeof videoPreflight>[0], rail);
     if (!pre.ok) return { kind: "refused", reason: pre.reason };
     return {
       kind: "priced",

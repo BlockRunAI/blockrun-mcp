@@ -379,31 +379,31 @@ test("the budget answer is a read-only checkBudget: fits, remaining, and the ref
   confirmCalls = [];
   budget.limit = 1;
   budget.spent = 0.3;
-  delegateAgent(budget, "bot", 0.2);
+  delegateAgent(budget, "bot", 0.25);
   const snapshot = () => JSON.stringify({ spent: budget.spent, calls: budget.calls, agents: [...budget.agents.entries()] });
   const before = snapshot();
 
-  // $0.1595 music fits the session ($0.70 left) and the agent ($0.20 left).
+  // $0.201 music (wallet rail) fits the session ($0.70 left) and the agent ($0.25 left).
   const fits = await quote("music", { prompt: "x" }, "bot");
   const b = fits.structuredContent!.budget as Record<string, unknown>;
   assert.equal(b.fits, true);
   assert.ok(Math.abs((b.session_remaining_usd as number) - 0.7) < 1e-9);
-  assert.deepEqual(b.agent, { id: "bot", limit_usd: 0.2, remaining_usd: 0.2 });
+  assert.deepEqual(b.agent, { id: "bot", limit_usd: 0.25, remaining_usd: 0.25 });
   // The SDK/manual-402 ceiling is the tolerance, then capped by what is left.
   assert.equal(fits.structuredContent!.max_usd, quoteToleranceCeiling(MUSIC_COST));
-  assert.equal(fits.structuredContent!.max_usd_within_budget, 0.2);
+  assert.equal(fits.structuredContent!.max_usd_within_budget, 0.25);
 
-  // A default $0.401 grok clip fits the session but not the agent's $0.20:
+  // A default $0.402 grok clip fits the session but not the agent's $0.25:
   // refused, with checkBudget's own reason.
   const over = await quote("video", { prompt: "x" }, "bot");
   const ob = over.structuredContent!.budget as Record<string, unknown>;
   assert.equal(ob.fits, false);
-  assert.match(String(ob.reason), /Agent "bot" budget \$0\.2000 would be exceeded/);
+  assert.match(String(ob.reason), /Agent "bot" budget \$0\.2500 would be exceeded/);
   assert.match(over.content[0].text, /does NOT fit/);
 
   // agent_id inside args counts too.
   const viaArgs = await quote("music", { prompt: "x", agent_id: "bot" });
-  assert.deepEqual((viaArgs.structuredContent!.budget as { agent: unknown }).agent, { id: "bot", limit_usd: 0.2, remaining_usd: 0.2 });
+  assert.deepEqual((viaArgs.structuredContent!.budget as { agent: unknown }).agent, { id: "bot", limit_usd: 0.25, remaining_usd: 0.25 });
 
   assert.equal(snapshot(), before, "quotes never change the ledger");
   assert.equal(confirmCalls.length, 0);

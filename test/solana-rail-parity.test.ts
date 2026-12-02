@@ -141,7 +141,7 @@ mock.module("@blockrun/llm", {
 });
 
 const { registerVideoTool, estimateVideoCost } = await import("../src/tools/video.js");
-const { registerMusicTool } = await import("../src/tools/music.js");
+const { registerMusicTool, musicCost } = await import("../src/tools/music.js");
 const { registerSpeechTool, speechCost } = await import("../src/tools/speech.js");
 const { registerImageTool, estimateCost: estimateImageCost } = await import("../src/tools/image.js");
 const { registerRealfaceTool } = await import("../src/tools/realface.js");
@@ -161,7 +161,8 @@ const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
 const INPUT = "x".repeat(1000);
 const TOOLS: Array<{ name: string; register: Register; args: Record<string, unknown>; estimate: number; happy: unknown }> = [
   { name: "video", register: registerVideoTool, args: { prompt: "a cube", model: "bytedance/seedance-2.0", duration_seconds: 5 }, estimate: estimateVideoCost("bytedance/seedance-2.0", 5), happy: { status: "completed", data: [{ url: "https://blockrun.ai/media/v.mp4", duration_seconds: 5 }] } },
-  { name: "music", register: registerMusicTool, args: { prompt: "lofi", instrumental: true, model: "minimax/music-2.5+" }, estimate: withTxFee(0.1575), happy: { data: [{ url: "https://blockrun.ai/media/x.mp3", duration_seconds: 30 }] } },
+  { name: "music", register: registerMusicTool, args: { prompt: "lofi", instrumental: true, model: "minimax/music-2.5+" }, estimate: musicCost("solana"), // $0.199 + the reserved fee; sol quotes $0.20 (2026-12-02)
+    happy: { data: [{ url: "https://blockrun.ai/media/x.mp3", duration_seconds: 30 }] } },
   { name: "speech", register: registerSpeechTool, args: { action: "speak", input: INPUT, model: "elevenlabs/flash-v2.5", response_format: "mp3" }, estimate: speechCost("elevenlabs/flash-v2.5", INPUT), happy: { data: [{ url: "https://blockrun.ai/media/s.mp3", format: "mp3" }] } },
   { name: "image", register: registerImageTool, args: { prompt: "a red cube", model: "zai/cogview-4", size: "1024x1024" }, estimate: estimateImageCost("zai/cogview-4", "1024x1024"), happy: { data: [{ url: "https://blockrun.ai/media/i.png" }] } },
   { name: "realface", register: registerRealfaceTool, args: { action: "portrait", name: "Ada", image_url: "https://ok.example.com/ada.png" }, estimate: withTxFee(0.01), happy: { asset_id: "ta_abc", name: "Ada" } },

@@ -155,7 +155,10 @@ function setAccountRail(on: boolean) {
   resetAuthCache();
 }
 
-const MUSIC_COST = withTxFee(0.1575);
+// One track's reserve on the wallet rails: $0.199 + the reserved fee. The
+// wallet gateways charge $0.20 a track (unpaid 402s 2026-12-02: 200000 micro
+// on Base, Solana and Arc); the account rail bills $0.1575 (tools/music.ts).
+const MUSIC_COST = withTxFee(0.199);
 const GROK = "xai/grok-imagine-video";
 const GROK_ESTIMATE = estimateVideoCost(GROK);
 
@@ -314,7 +317,7 @@ test("a job that finishes inside the window is returned directly, unchanged", as
 
 test("music on Base: a paid submit still in flight at the window answers pending without claiming or denying a charge", async () => {
   reset();
-  quotedAmount = "157500";
+  quotedAmount = "200000";
   const submit = deferred<unknown>();
   script = [resp402, () => submit.promise];
   const h = makeHarness();
@@ -328,8 +331,8 @@ test("music on Base: a paid submit still in flight at the window answers pending
   submit.resolve(trackInline());
   const res = await h.jobs({ job_id: pending.structuredContent.job_id, wait_seconds: 60 });
   assert.notEqual(res.isError, true, text(res));
-  assert.match(text(res), /Cost: \$0\.1575/);
-  assert.ok(Math.abs(h.budget.spent - 0.1575) < 1e-9, `booked once: spent=${h.budget.spent}`);
+  assert.match(text(res), /Cost: \$0\.2000/);
+  assert.ok(Math.abs(h.budget.spent - 0.2) < 1e-9, `booked once: spent=${h.budget.spent}`);
   assert.equal(h.budget.calls, 1);
 });
 
@@ -354,13 +357,13 @@ test("video on Base: failed job, give-up with a poll in flight, and an answered 
 
 test("music on Base: failed job and give-up read the same through blockrun_jobs", async () => {
   const run = (h: ReturnType<typeof makeHarness>, extra: Record<string, unknown>) => h.music({ prompt: "lofi", ...extra });
-  const failed = await sameBothWays(() => { reset(); quotedAmount = "157500"; script = [resp402, musicSubmit, () => ok({ status: "failed", error: "minimax down" })]; }, run);
+  const failed = await sameBothWays(() => { reset(); quotedAmount = "200000"; script = [resp402, musicSubmit, () => ok({ status: "failed", error: "minimax down" })]; }, run);
   assert.match(text(failed.collected), /minimax down/);
   assert.equal(failed.b.budget.spent, 0);
 
-  const giveUp = await sameBothWays(() => { reset(); quotedAmount = "157500"; script = [resp402, musicSubmit, () => { clockOffset += 3_600_000; throw abortError(); }]; }, run);
+  const giveUp = await sameBothWays(() => { reset(); quotedAmount = "200000"; script = [resp402, musicSubmit, () => { clockOffset += 3_600_000; throw abortError(); }]; }, run);
   assert.match(text(giveUp.collected), /MAY have gone through/);
-  assert.ok(Math.abs(giveUp.b.budget.spent - 0.1575) < 1e-9);
+  assert.ok(Math.abs(giveUp.b.budget.spent - 0.2) < 1e-9);
 });
 
 // ---------------------------------------------------------------------------
@@ -508,7 +511,7 @@ test("a decline in the confirm dialog returns at once and registers nothing", as
 
 test("time spent in the confirm dialog counts against wait_seconds: a window it used up answers pending right after begin", async () => {
   reset();
-  quotedAmount = "157500";
+  quotedAmount = "200000";
   const submit = deferred<unknown>();
   script = [resp402, () => submit.promise];
   const h = makeHarness({
@@ -526,7 +529,7 @@ test("time spent in the confirm dialog counts against wait_seconds: a window it 
   submit.resolve(trackInline());
   const res = await h.jobs({ job_id: pending.structuredContent.job_id, wait_seconds: 30 });
   assert.match(text(res), /Track ready/);
-  assert.ok(Math.abs(h.budget.spent - 0.1575) < 1e-9);
+  assert.ok(Math.abs(h.budget.spent - 0.2) < 1e-9);
 });
 
 test("a background task that throws out of its own catch is captured, never an unhandled rejection", async () => {
@@ -783,7 +786,7 @@ test("the out-of-funds branch hands the top-up the rail the job paid on, not the
 
   // Same for music.
   reset();
-  quotedAmount = "157500";
+  quotedAmount = "200000";
   const mq = deferred<unknown>();
   script = [() => mq.promise, () => ({ status: 402, ok: false, headers: headers(), json: async () => ({}) })];
   const hm = makeHarness();

@@ -674,8 +674,9 @@ export const DEFAULT_CHAT_PRICE = { input: 5, output: 30 } as const;
  * NOT on the account rail. api.blockrun.ai publishes `platform_fee_percent: 0`
  * on every chat row (enterprise is exempt, PF-9) and bills the list rates, so
  * accountLedgerUsd and anthropicAccountLedgerUsd stay at list. The reserve is
- * rail-agnostic and carries the fee there too — a 5% over-reserve, the same
- * deliberate rounding as reserving a transaction fee that rail never charges.
+ * rail-agnostic and carries the fee there too — while it was 5%, a 5%
+ * over-reserve, the same deliberate rounding as reserving a transaction fee
+ * that rail never charges; at 0 the rails agree.
  *
  * A constant rather than a live read: the estimators are synchronous and pure,
  * like every other price mirrored here. `npm run verify:prices` reads
@@ -683,7 +684,15 @@ export const DEFAULT_CHAT_PRICE = { input: 5, output: 30 } as const;
  * any publishes more than this (and if api.blockrun.ai publishes anything
  * above 0), so a fee change surfaces as a failed gate, not as a short reserve.
  */
-export const CHAT_PLATFORM_FEE_PERCENT = 5;
+//
+// 0 SINCE 2026-11-30. The gateway removed the 5% chat platform fee (and the 5%
+// media markup) on Base and Solana — blockrun 87192b87, "fix(pricing): remove
+// the 5% chat platform fee and the 5% media markup", PF-10 in its
+// specs/2026-11-30-remove-platform-fee.md; the constant and the public
+// `platform_fee_percent` field stay, at 0. verify:prices found every paid chat
+// row on Base, Solana and Arc publishing 0% and the reserve and the native
+// ledger ~5% high. The mechanism is kept so a reinstated fee is one number.
+export const CHAT_PLATFORM_FEE_PERCENT = 0;
 
 /** 1 + CHAT_PLATFORM_FEE_PERCENT/100: what a per-token paid chat amount is multiplied by. */
 export const CHAT_PLATFORM_FEE_FACTOR = 1 + CHAT_PLATFORM_FEE_PERCENT / 100;
