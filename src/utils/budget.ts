@@ -8,7 +8,7 @@ function formatUsd(amount: number): string {
 }
 
 /**
- * Coerce an estimate into a usable, non-poisonous cost.
+ * An estimate as a usable cost, or null when it is not a finite number.
  *
  * `Math.max(0, x)` alone is NOT safe: for NaN, a function, or a string it yields
  * NaN, and NaN silently disables every cap in the process — `cost > 0` is false
@@ -16,12 +16,20 @@ function formatUsd(amount: number): string {
  * `spent + cost > limit` is false forever. That reached production once, via a
  * prototype-chain hit on modal's GPU table returning Object.prototype.toString.
  *
- * A non-finite estimate is a BUG in an estimator, and it must fail CLOSED here
- * rather than take the ledger with it.
+ * A non-finite estimate is a BUG in an estimator. It used to be coerced to 0,
+ * which kept the ledger finite but let the call through the gate as FREE —
+ * fail-open for exactly the call whose price nobody could compute. checkBudget
+ * now refuses it (null); only the ledger writes below still map it to 0, so a
+ * bad figure can never poison `spent`.
  */
-function coerceCost(estimatedCost: unknown): number {
-  if (typeof estimatedCost !== "number" || !Number.isFinite(estimatedCost)) return 0;
+function finiteCost(estimatedCost: unknown): number | null {
+  if (typeof estimatedCost !== "number" || !Number.isFinite(estimatedCost)) return null;
   return Math.max(0, estimatedCost);
+}
+
+/** For ledger WRITES only: a non-finite figure must not poison `spent`. */
+function coerceCost(estimatedCost: unknown): number {
+  return finiteCost(estimatedCost) ?? 0;
 }
 
 export function checkBudget(
@@ -29,7 +37,23 @@ export function checkBudget(
   agentId?: string,
   estimatedCost: number = 0.001,
 ): { allowed: boolean; reason?: string } {
-  const cost = coerceCost(estimatedCost);
+  const cost = finiteCost(estimatedCost);
+  if (cost === null) {
+    return {
+      allowed: false,
+      reason: `This call's cost estimate is not a number (${String(estimatedCost)}), so it cannot be checked against the budget — refused rather than run as if it were free. No charge was made. This is a bug in the tool's price table; please report it`,
+    };
+  }
+
+  // The operator set BLOCKRUN_BUDGET_LIMIT and it does not parse. Unlimited is
+  // the one reading guaranteed to be wrong, so paid calls stop here until the
+  // process restarts with a valid value. Free calls still run.
+  if (cost > 0 && budget.invalidLimitEnv !== undefined) {
+    return {
+      allowed: false,
+      reason: `BLOCKRUN_BUDGET_LIMIT="${budget.invalidLimitEnv}" is not a valid USD amount, so this server refuses paid calls instead of running without the cap you asked for. No charge was made. Fix it (e.g. BLOCKRUN_BUDGET_LIMIT=5 or BLOCKRUN_BUDGET_LIMIT=$2.50) and restart the MCP server`,
+    };
+  }
 
   // Check global limit first. Use the next-call estimate so a budget cannot be
   // exceeded by one final paid request.
@@ -82,6 +106,7 @@ export function reserveBudget(
   const check = checkBudget(budget, agentId, estimatedCost);
   if (!check.allowed) return { allowed: false, reason: check.reason, release: () => {} };
 
+  // Finite: checkBudget refused anything else.
   const cost = coerceCost(estimatedCost);
   budget.spent += cost;
   const agentBudget = agentId ? budget.agents.get(agentId) : undefined;
@@ -214,12 +239,28 @@ export function recordActualSpend(
  * Parse the optional BLOCKRUN_BUDGET_LIMIT env var into a default global spend
  * cap (USD). Without it the server starts UNLIMITED — an agent loop can drain
  * the funded wallet before the user ever runs blockrun_wallet action:"budget".
- * Accepts "5", "5.00", or "$5"; ignores junk / non-positive values (→ null).
+ * Accepts "5", "5.00", or "$5"; junk / non-positive values return null, and
+ * the caller must tell that apart from unset (see budgetFromEnv): a junk
+ * BLOCKRUN_BUDGET_LIMIT fails closed, while a junk BLOCKRUN_CONFIRM_THRESHOLD
+ * keeps its documented meaning ("ask for every charge").
  */
 export function parseBudgetLimitEnv(raw: string | undefined): number | null {
   if (!raw) return null;
   const n = Number(raw.trim().replace(/^\$/, ""));
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * The ledger's starting state from BLOCKRUN_BUDGET_LIMIT. Unset or blank is
+ * unlimited (the default). A value that does not parse is NOT unlimited: the
+ * operator asked for a cap, so `invalidLimitEnv` is set and checkBudget
+ * refuses every paid call until the process restarts with a valid value.
+ */
+export function budgetFromEnv(raw: string | undefined): BudgetState {
+  const limit = parseBudgetLimitEnv(raw);
+  const budget: BudgetState = { limit, spent: 0, calls: 0, agents: new Map() };
+  if (raw?.trim() && limit === null) budget.invalidLimitEnv = raw;
+  return budget;
 }
 
 // ---------------------------------------------------------------------------

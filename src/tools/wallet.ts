@@ -171,6 +171,12 @@ Do NOT call this for actual AI queries — use blockrun_chat for that.`,
         const limitStr = budget.limit !== null ? `$${budget.limit.toFixed(2)}` : "Unlimited";
         const remainingStr = remaining !== null ? `$${remaining.toFixed(4)}` : "N/A";
 
+        // The session cannot lift a refusal it did not set: only a restart
+        // with a valid BLOCKRUN_BUDGET_LIMIT does (checkBudget).
+        if (budget.invalidLimitEnv !== undefined) {
+          outcome += ` | PAID CALLS REFUSED: BLOCKRUN_BUDGET_LIMIT="${budget.invalidLimitEnv}" is not a valid USD amount; fix it and restart the MCP server`;
+        }
+
         return {
           content: [{ type: "text", text: `Session Budget: ${limitStr} | Spent: $${budget.spent.toFixed(4)} | Calls: ${budget.calls} | Remaining: ${remainingStr}${outcome}` }],
           structuredContent: {

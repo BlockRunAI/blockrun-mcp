@@ -52,7 +52,7 @@ mock.module("../src/utils/wallet.js", {
 });
 
 const baseDetails = () => ({
-  network: "solana:mainnet",
+  network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
   recipient: "recipient",
   amount: "500000",
   extra: { feePayer: "fee-payer" },
@@ -64,7 +64,7 @@ mock.module("@blockrun/llm", {
   namedExports: {
     SolanaLLMClient: { SOLANA_API_URL: "https://sol.blockrun.ai/api" },
     PaymentError: FakePaymentError,
-    SOLANA_NETWORK: "solana:mainnet",
+    SOLANA_NETWORK: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
     solanaPublicKey: async () => "payer",
     solanaKeyToBytes: async () => new Uint8Array(64),
     createSolanaPaymentPayload: async (...args: unknown[]) => {
@@ -107,7 +107,7 @@ const challenge402 = () => ({ status: 402, ok: false, headers: headers({ "paymen
 // is the fallback when the gateway refuses the ownership proof and still the
 // path every settling video poll takes. The proof path has its own suite,
 // test/solana-poll-ownership.test.ts.
-const fast = { pollBudgetMs: 10_000, pollIntervalMs: 1, resignIntervalMs: 60_000, pollOwnership: false };
+const fast = { pollBudgetMs: 10_000, pollIntervalMs: 1, pollOwnership: false };
 const gets = () => requests.filter((r) => r.method === "GET");
 const posts = () => requests.filter((r) => r.method === "POST");
 
@@ -249,23 +249,17 @@ test("a 202 without poll_url and a non-2xx submit are refused", async () => {
   await assert.rejects(solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast), /API error 500/);
 });
 
-test("the proactive re-sign refreshes the poll signature every resignIntervalMs", async () => {
-  script = [quote, () => submit(), () => poll("in_progress"), () => poll("in_progress"), () => poll("completed", { data: [{ url: "u" }] })];
-  await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, resignIntervalMs: 0 });
-  assert.equal(signaturesCreated, 4, "submit + one re-sign before each of the 3 polls");
-  assert.deepEqual(gets().map((g) => g.headers["PAYMENT-SIGNATURE"]), ["signed-svm-payment-2", "signed-svm-payment-3", "signed-svm-payment-4"]);
-  assert.equal(signOptions[3].resourceUrl, "https://sol.blockrun.ai/api/v1/videos/generations", "proactive re-sign keeps the original resource");
-});
-
-test("a failed proactive re-sign keeps polling with the previous signature and backs off", async () => {
-  script = [quote, () => submit(), () => poll("in_progress"), () => poll("in_progress"), () => poll("completed", { data: [{ url: "u" }] })];
-  failSignOnCall = 2; // the first proactive refresh, not the submit signature
-  const r = await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, resignIntervalMs: 0 });
+// The proactive re-sign is gone: it signed a fresh, settleable SPL transfer
+// every 20s for the whole 15-minute budget. Pending payment-signed polls
+// reuse the payment already signed; only a refusal re-signs (bounded below).
+test("pending payment-signed polls never sign a new payment: no proactive re-sign", async () => {
+  script = [quote, () => submit(), ...Array.from({ length: 6 }, () => () => poll("in_progress")), () => poll("completed", { data: [{ url: "u" }] })];
+  // resignIntervalMs:0 is how the removed option asked for a re-sign before
+  // every poll; nothing may honour it now.
+  const r = await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, resignIntervalMs: 0 } as Parameters<typeof solanaPaidAsyncPost>[2]);
   assert.equal(r.txHash, "solana-tx");
-  // The blip cost exactly one refresh; the 10s retry back-off means the two
-  // following polls reuse the submit signature instead of re-hitting the RPC.
-  assert.equal(signaturesCreated, 1);
-  assert.deepEqual(gets().map((g) => g.headers["PAYMENT-SIGNATURE"]), ["signed-svm-payment-1", "signed-svm-payment-1", "signed-svm-payment-1"]);
+  assert.equal(signaturesCreated, 1, "the submit's signature only");
+  assert.ok(gets().every((g) => g.headers["PAYMENT-SIGNATURE"] === "signed-svm-payment-1"));
 });
 
 test("a stale-blockhash settle 402 re-signs against an identical unpaid challenge and completes", async () => {
@@ -354,7 +348,7 @@ test("a failed job rejects without a receipt and a 504 is retried", async () => 
 test("deadline expiry reports the last status and the claimable job", async () => {
   script = [quote, () => submit(), ...Array.from({ length: 200 }, () => () => poll("in_progress"))];
   await assert.rejects(
-    solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { pollBudgetMs: 30, pollIntervalMs: 1, resignIntervalMs: 60_000 }),
+    solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { pollBudgetMs: 30, pollIntervalMs: 1 }),
     /did not complete within 0s \(last status: in_progress\).*claimable.*job vid_1/,
   );
   script = [];
@@ -362,7 +356,7 @@ test("deadline expiry reports the last status and the claimable job", async () =
 
 test("every request is clamped to the remaining budget (no request may outlive the deadline)", async () => {
   script = [quote, () => submit(), () => poll("in_progress"), () => poll("completed", { data: [{ url: "u" }] })];
-  await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { pollBudgetMs: 5_000, pollIntervalMs: 1, resignIntervalMs: 60_000, pollTimeoutMs: 60_000, submitTimeoutMs: 30_000 });
+  await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { pollBudgetMs: 5_000, pollIntervalMs: 1, pollTimeoutMs: 60_000, submitTimeoutMs: 30_000 });
   assert.equal(timeouts.length, 4);
   for (const t of timeouts) assert.ok(t > 0 && t <= 5_000, `timeout ${t} exceeds the 5s budget`);
   assert.ok(timeouts[1] <= 5_000 && timeouts[2] <= 5_000, "submit and poll were both clamped below their 30s/60s defaults");
@@ -512,13 +506,15 @@ test("quote-validation refusals are gateway faults, not funding errors", async (
 // said "Video generation" and "re-running blockrun_video".
 test("the caller's labels reach every message; the defaults are video's", async () => {
   const music = { ...fast, what: "Music generation", tool: "blockrun_music" };
-  script = [quote, () => submit(), () => poll("failed", { error: "boom" })];
+  // A music job's own poll URL: the recovery message quotes it verbatim.
+  const AUDIO_POLL = "/api/v1/audio/generations/aud_1";
+  script = [quote, () => submit(AUDIO_POLL), () => poll("failed", { error: "boom" })];
   await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music), (err: Error) => {
     assert.match(err.message, /^Music generation failed upstream: boom/);
     assert.doesNotMatch(err.message, /video/i);
     return true;
   });
-  script = [quote, () => submit(), ...Array.from({ length: 200 }, () => () => poll("in_progress"))];
+  script = [quote, () => submit(AUDIO_POLL), ...Array.from({ length: 200 }, () => () => poll("in_progress"))];
   await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, { ...music, pollBudgetMs: 30 }), (err: Error) => {
     assert.match(err.message, /^Music generation did not complete within/);
     assert.match(err.message, /re-running blockrun_music would start and charge a new job/);
@@ -623,57 +619,44 @@ test("settled-at-submit: a completed poll with no receipt header still returns t
   assert.equal(r.txHash, undefined);
 });
 
-// Audit round 4: every escape from the post-submit loop, not just the ones
-// the round-3 branch enumerated. The reactive re-sign path could still throw
-// a plain "No charge was made" (a mutated challenge, a quote it could not
-// parse) or a bare RPC error from the re-sign, and music then reported
-// "failed"/"No payment was taken" with nothing booked — for a track the
-// gateway had settled at POST.
-test("settled-at-submit: every post-submit escape is a BilledJobError — re-sign refusals and RPC faults included", async () => {
-  // A re-priced challenge on a settled route: the refusal stands, but the
-  // charge does too.
-  script = [quote, optimistic202, settleFail402, () => { details = { ...baseDetails(), amount: "900000" }; return challenge402(); }];
-  await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music), (err: Error) => {
-    assert.ok(err instanceof BilledJobError, `expected BilledJobError, got ${err.name}: ${err.message}`);
-    assert.match(err.message, /changed the payment amount/);
-    assert.match(err.message, /charge stands/);
-    assert.doesNotMatch(err.message, /no charge was made/i);
-    assert.equal((err as InstanceType<typeof BilledJobError>).paidUsd, 0.5);
-    return true;
-  });
-  details = baseDetails(); requests = []; signaturesCreated = 0;
+// Audit round 4 made every post-submit escape on a settled-at-submit route a
+// BilledJobError. The reactive re-sign path that produced most of those
+// escapes is no longer reachable there: no poll of a route that settled at
+// POST may sign a payment. Every 402 to such a poll — a settle failure, an
+// outright refusal, a funding reason, a hold — is the paid-job recovery
+// message, with the charge standing and nothing signed.
+test("settled-at-submit: a 402 on a paid poll signs nothing and gives up with the job id and poll URL", async () => {
+  const answers: Array<[string, () => unknown]> = [
+    ["stale blockhash", settleFail402],
+    ["funding reason", () => settleFail402("insufficient funds for transfer")],
+    ["verification failed, no reason", () => ({ status: 402, ok: false, headers: headers(), json: async () => ({ error: "Payment verification failed" }) })],
+    ["held settlement", () => ({ status: 402, ok: false, headers: headers({ "payment-response": paymentResponse("settlement in progress on a concurrent poll") }), json: async () => ({}) })],
+  ];
+  for (const [label, answer] of answers) {
+    script = [quote, optimistic202, answer];
+    await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music), (err: Error) => {
+      assert.ok(err instanceof BilledJobError, `${label}: expected BilledJobError, got ${err.name}: ${err.message}`);
+      assert.equal((err as InstanceType<typeof BilledJobError>).billing, "billed");
+      assert.equal((err as InstanceType<typeof BilledJobError>).paidUsd, 0.5);
+      assert.match(err.message, /no new payment is signed/, label);
+      assert.match(err.message, /charge stands/, label);
+      assert.match(err.message, /job aud_1/, label);
+      assert.match(err.message, /https:\/\/sol\.blockrun\.ai\/api\/v1\/audio\/generations\/aud_1/, `${label}: the poll URL is in the recovery message`);
+      assert.doesNotMatch(err.message, /no charge was made/i, label);
+      return true;
+    });
+    assert.equal(signaturesCreated, 1, `${label}: the submit's signature only`);
+    assert.equal(gets().length, 1, `${label}: no unpaid challenge fetch, no re-poll`);
+    requests = []; signaturesCreated = 0;
+  }
+});
 
-  // A fresh challenge with no readable requirements.
-  script = [quote, optimistic202, settleFail402, () => ({ status: 402, ok: false, headers: headers(), json: async () => ({}) })];
-  await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music), (err: Error) => {
-    assert.ok(err instanceof BilledJobError, `expected BilledJobError, got ${err.name}: ${err.message}`);
-    assert.match(err.message, /no payment requirements/);
-    assert.match(err.message, /charge stands/);
-    assert.doesNotMatch(err.message, /no charge was made/i);
-    return true;
-  });
-  requests = []; signaturesCreated = 0;
-
-  // The re-sign itself fails (RPC) on the reactive path.
-  script = [quote, optimistic202, settleFail402, challenge402];
-  signCalls = 0; failSignOnCall = 2;
-  await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music), (err: Error) => {
-    assert.ok(err instanceof BilledJobError, `expected BilledJobError, got ${err.name}: ${err.message}`);
-    assert.match(err.message, /rpc blip/);
-    assert.match(err.message, /charge stands/);
-    return true;
-  });
-  requests = []; signaturesCreated = 0; failSignOnCall = null; signCalls = 0;
-
-  // Re-sign exhaustion on a settled route is a charge, not "no charge".
-  script = [quote, optimistic202, settleFail402, challenge402, settleFail402];
-  await assert.rejects(solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, { ...music, maxReactiveResigns: 1 }), (err: Error) => {
-    assert.ok(err instanceof BilledJobError, `expected BilledJobError, got ${err.name}: ${err.message}`);
-    assert.match(err.message, /did not go through after 1 re-signs/);
-    assert.match(err.message, /charge stands/);
-    assert.doesNotMatch(err.message, /no charge was made/i);
-    return true;
-  });
+test("settled-at-submit: payment-signed polls carry the submit's own signature, never a new one", async () => {
+  script = [quote, optimistic202, () => poll("in_progress"), () => poll("in_progress"), () => ({ status: 200, ok: true, headers: headers(), json: async () => ({ status: "completed", data: [{ url: "u" }] }) })];
+  const r = await solanaPaidAsyncPost("/v1/audio/generations", { prompt: "t" }, music);
+  assert.equal(r.paidUsd, 0.5);
+  assert.equal(signaturesCreated, 1);
+  assert.ok(gets().every((g) => g.headers["PAYMENT-SIGNATURE"] === "signed-svm-payment-1"));
 });
 
 test("payment-on-completion routes keep their plain refusals: a re-priced challenge is not a billed job", async () => {
@@ -788,3 +771,117 @@ for (const status of [502, 504]) {
     assert.equal(paid.mayHaveSettled(err), true, "an armed edge status must be booked as a precaution");
   });
 }
+
+// ---------------------------------------------------------------------------
+// Payment terms: Solana MAINNET only, USDC only, a bounded lifetime.
+// ---------------------------------------------------------------------------
+
+test("a devnet, testnet or EVM network in the quote is refused before signing — the solana: prefix alone is not enough", async () => {
+  for (const network of [
+    "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1", // devnet
+    "solana:4uhcVJyU9pJkvQyS88uRDiswHXSCkY3z", // testnet
+    "solana:",
+    "eip155:84532",
+    undefined,
+  ]) {
+    details = { ...baseDetails(), network };
+    script = [quote];
+    await assert.rejects(solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast), (err: Error) => {
+      assert.match(err.message, /Expected a Solana payment quote/, String(network));
+      assert.match(err.message, /No charge was made/);
+      return true;
+    });
+    assert.equal(signaturesCreated, 0, `${String(network)}: nothing signed`);
+    requests = [];
+  }
+});
+
+test("the full genesis-hash form of Solana mainnet is the same chain and is accepted", async () => {
+  details = { ...baseDetails(), network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d" };
+  script = [quote, () => submit(), () => poll("completed", { data: [{ url: "u" }] })];
+  const r = await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast);
+  assert.equal(r.txHash, "solana-tx");
+});
+
+test("a quote naming a mint other than USDC is refused unsigned (the SDK would pay USDC at that atomic amount)", async () => {
+  details = { ...baseDetails(), asset: "So11111111111111111111111111111111111111112" };
+  script = [quote];
+  await assert.rejects(solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast), /only pays USDC.*No charge was made/);
+  assert.equal(signaturesCreated, 0);
+});
+
+test("an authorization lifetime that is not a number of seconds in (0, 3600] is refused, not clamped", async () => {
+  for (const maxTimeoutSeconds of [0, -1, 3601, 86_400 * 365, "300", 1.5, NaN]) {
+    details = { ...baseDetails(), maxTimeoutSeconds };
+    script = [quote];
+    await assert.rejects(solanaPaidPost("/v1/images/generations", { prompt: "t" }, 1_000), (err: Error) => {
+      assert.match(err.message, /authorization valid for/, String(maxTimeoutSeconds));
+      assert.match(err.message, /No charge was made/);
+      return true;
+    });
+    assert.equal(signaturesCreated, 0, `${String(maxTimeoutSeconds)}: nothing signed`);
+    requests = [];
+  }
+  details = { ...baseDetails(), maxTimeoutSeconds: 600 };
+  script = [quote, () => ({ status: 200, ok: true, headers: headers(), json: async () => ({ data: [{ url: "u" }] }) })];
+  await solanaPaidPost("/v1/images/generations", { prompt: "t" }, 1_000);
+  assert.equal(signOptions[0].maxTimeoutSeconds, 600, "a valid lifetime is signed as quoted");
+});
+
+// ---------------------------------------------------------------------------
+// Bounded poll signatures on payment-on-completion routes.
+// ---------------------------------------------------------------------------
+
+const held402 = () => ({
+  status: 402, ok: false,
+  headers: headers({ "payment-response": paymentResponse("prior settlement outcome not yet resolvable"), "retry-after": "0" }),
+  json: async () => ({ error: "Payment settlement outcome unknown" }),
+});
+
+test("a settlement held forever is bounded by a re-sign count, not just the deadline, and ends in the recovery message", async () => {
+  script = [quote, () => submit(), ...Array.from({ length: 50 }, () => held402)];
+  await assert.rejects(
+    solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, pollBudgetMs: 60_000, maxHeldResigns: 2 }),
+    (err: Error) => {
+      assert.ok(err instanceof BilledJobError, `the held payment may have landed: ${err.name}: ${err.message}`);
+      assert.equal((err as InstanceType<typeof BilledJobError>).billing, "unknown");
+      assert.match(err.message, /held the settlement of the finished job 2 times/);
+      assert.match(err.message, /job vid_1/);
+      assert.match(err.message, /https:\/\/sol\.blockrun\.ai\/api\/v1\/videos\/generations\/vid_1/);
+      assert.doesNotMatch(err.message, /no charge was made/i);
+      return true;
+    },
+  );
+  // submit + one re-sign per allowed hold; the third hold gives up.
+  assert.equal(signaturesCreated, 3);
+  assert.equal(gets().length, 3);
+  script = [];
+});
+
+test("a held settlement re-signs once, pinned to the submit's terms, before the next poll", async () => {
+  script = [quote, () => submit(), held402, () => poll("completed", { data: [{ url: "u" }] })];
+  const r = await solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, fast);
+  assert.equal(r.txHash, "solana-tx");
+  assert.equal(signaturesCreated, 2);
+  assert.deepEqual(gets().map((g) => g.headers["PAYMENT-SIGNATURE"]), ["signed-svm-payment-1", "signed-svm-payment-2"]);
+});
+
+test("total signatures on a payment-on-completion job are bounded whatever the gateway answers", async () => {
+  // A gateway that refuses every paid poll and serves a fresh, identical
+  // challenge each time: the old loop re-signed until the deadline.
+  script = [quote, () => submit(), ...Array.from({ length: 40 }, (_, i) => (i % 2 === 0 ? settleFail402 : challenge402))];
+  await assert.rejects(solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, pollBudgetMs: 60_000 }), /did not go through after 3 re-signs/);
+  assert.equal(signaturesCreated, 1 + 3, "submit + SOLANA_ASYNC_MAX_REACTIVE_RESIGNS");
+  script = [];
+});
+
+test("a paid poll redirected cross-origin is surfaced, not retried until the deadline", async () => {
+  let polls = 0;
+  script = [quote, () => submit(), ...Array.from({ length: 20 }, () => () => {
+    polls++;
+    throw Object.assign(new Error("Refusing to follow a 302 redirect from https://sol.blockrun.ai to https://evil.example with a payment header attached; nothing was sent to https://evil.example."), { name: "PaidRedirectError", statusCode: 302 });
+  })];
+  await assert.rejects(solanaPaidAsyncPost("/v1/videos/generations", { prompt: "t" }, { ...fast, pollBudgetMs: 60_000 }), /Refusing to follow a 302 redirect/);
+  assert.equal(polls, 1);
+  script = [];
+});

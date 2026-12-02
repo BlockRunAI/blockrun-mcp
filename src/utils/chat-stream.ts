@@ -547,7 +547,10 @@ export function settlementOnThrow(
   },
 ): SettlementVerdict {
   // A $0 estimate is a free model: whatever happened, it cannot have cost
-  // anything, and mode:"free" must keep walking its candidates.
+  // anything, and mode:"free" must keep walking its candidates. True by
+  // construction on the wallet rails, not by assumption: blockrun_chat sends
+  // every $0-estimate call through utils/free-chat.ts, which cannot sign, so
+  // a gateway that starts charging a free id gets a refusal and no payment.
   if (!(opts.estimateUsd > 0)) return "none";
   if (error instanceof AcceptedThenFailedError) return "settled";
 

@@ -2,7 +2,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { TOOL_ANNOTATIONS } from "../tool-annotations.js";
 import { z } from "zod";
-import { buildClient, buildClientWithTimeout, getAnthropicClient, baseOnlyMessage } from "../utils/wallet.js";
+import { buildClient, buildClientWithTimeout, getAnthropicClient, baseOnlyMessage, getApiBase } from "../utils/wallet.js";
+import { buildUnpaidChatClient } from "../utils/free-chat.js";
 import { isApiKeyMode } from "../utils/auth.js";
 import {
   completeChat,
@@ -548,6 +549,17 @@ Run blockrun_models to see all available models with pricing.`,
       // stale budget; release in finally once the call settles or fails (the
       // real settled cost is booked separately via recordActualSpend).
       const gate = reserveBudget(budget, agent_id, estimatedCost);
+      // A $0 reserve is a promise that this call cannot cost anything. On the
+      // wallet rails the SDK clients would pay any 402 the gateway returned —
+      // a free id it had started charging was paid, unbudgeted. So the free
+      // paths go out through a client that cannot sign (utils/free-chat.ts):
+      // a 402 there is refused, and nothing is paid. The account rail has no
+      // x402 to refuse and keeps the SDK client.
+      const freeUnpaid = estimatedCost === 0 && !isApiKeyMode();
+      const unpaidClient = (timeoutMs: number): ApiClient =>
+        buildUnpaidChatClient(getApiBase(), timeoutMs) as unknown as ApiClient;
+      // The SDK client's default request timeout, for an explicit free model.
+      const FREE_EXPLICIT_TIMEOUT_MS = 600_000;
       if (!gate.allowed) {
         return {
           content: [{ type: "text", text: `${gate.reason}. Use blockrun_wallet with action: "report" to see usage, or action: "delegate" to increase agent budget.` }],
@@ -685,7 +697,7 @@ Run blockrun_models to see all available models with pricing.`,
         // What a failed attempt cost, if anything (see settledThenFailedText).
         let failedBooking: FailedBooking | null = null;
         try {
-          const { reply, notes, fields } = await attempt(llm(), targetModel, fullMessages, true, (b) => { failedBooking = b; });
+          const { reply, notes, fields } = await attempt(freeUnpaid ? unpaidClient(FREE_EXPLICIT_TIMEOUT_MS) : llm(), targetModel, fullMessages, true, (b) => { failedBooking = b; });
           return {
             content: [{ type: "text", text: `[${targetModel} | ${fullMessages.length} msgs]\n\n${reply}${notes}` }],
             structuredContent: { model_used: targetModel, response: reply, message_count: fullMessages.length, ...fields },
@@ -699,7 +711,7 @@ Run blockrun_models to see all available models with pricing.`,
       if (model) {
         let failedBooking: FailedBooking | null = null;
         try {
-          const { reply, notes, fields } = await attempt(llm(), model, [
+          const { reply, notes, fields } = await attempt(freeUnpaid ? unpaidClient(FREE_EXPLICIT_TIMEOUT_MS) : llm(), model, [
             ...(system ? [{ role: "system" as const, content: system }] : []),
             { role: "user" as const, content: message },
           ], true, (b) => { failedBooking = b; });
@@ -720,7 +732,9 @@ Run blockrun_models to see all available models with pricing.`,
       // models where a multi-minute completion is the job, not a fault; free
       // models fail by crawling and there are several of them to fall through.
       // See FREE_MODEL_TIMEOUT_MS for the measurements behind the numbers.
-      const freeClient = routingMode === "free" ? buildClientWithTimeout(FREE_MODEL_TIMEOUT_MS) : null;
+      const freeClient = routingMode === "free"
+        ? freeUnpaid ? unpaidClient(FREE_MODEL_TIMEOUT_MS) : buildClientWithTimeout(FREE_MODEL_TIMEOUT_MS)
+        : null;
       const routingClient = freeClient ?? llm();
       const loopStartedAt = Date.now();
 

@@ -125,6 +125,14 @@ mock.module("../src/utils/wallet.js", {
   },
 });
 
+// The wallet rails send every $0-estimate chat (an explicit free model,
+// mode:"free") through utils/free-chat.ts, which cannot sign a payment. These
+// suites script the free tier with fakes, so that transport is the fake too;
+// test/free-chat.test.ts pins the real one against a local server.
+mock.module("../src/utils/free-chat.js", {
+  namedExports: { buildUnpaidChatClient: () => (chain === "solana" ? makeSolanaFake() : makeBaseFake()) },
+});
+
 const { registerChatTool, estimateChatCost } = await import("../src/tools/chat.js");
 
 type Result = { content: Array<{ type: string; text: string }>; structuredContent?: Record<string, unknown>; isError?: boolean };

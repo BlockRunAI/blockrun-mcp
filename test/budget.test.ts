@@ -204,3 +204,35 @@ test("a non-finite estimate cannot disable the budget cap", () => {
     assert.equal(checkBudget(b, undefined, 500).allowed, false, `cap died after ${String(poison)}`);
   }
 });
+
+// Coercing a non-finite estimate to 0 kept the ledger finite but let the call
+// through the gate as FREE — fail-open for exactly the call nobody could price.
+test("a non-finite estimate is refused at the gate, with nothing reserved", () => {
+  for (const poison of [NaN, Infinity, -Infinity, "0.5", null, {}, () => 1] as any[]) {
+    const b: BudgetState = { limit: null, spent: 0, calls: 0, agents: new Map() };
+    const check = checkBudget(b, undefined, poison);
+    assert.equal(check.allowed, false, `checkBudget(${String(poison)}) allowed an unpriceable call`);
+    assert.match(check.reason ?? "", /not a number.*No charge was made/);
+    const gate = reserveBudget(b, undefined, poison);
+    assert.equal(gate.allowed, false, `reserveBudget(${String(poison)}) allowed it`);
+    assert.equal(b.spent, 0);
+  }
+  // A finite zero is a real free call and still runs.
+  assert.equal(checkBudget({ limit: 1, spent: 1, calls: 0, agents: new Map() }, undefined, 0).allowed, true);
+});
+
+// An unreadable BLOCKRUN_BUDGET_LIMIT used to seed limit:null — unlimited.
+test("an invalid operator limit refuses every paid call and still lets a free one through", () => {
+  const b: BudgetState = { limit: null, spent: 0, calls: 0, agents: new Map(), invalidLimitEnv: "5,00" };
+  for (const usd of [0.000001, 0.01, 5]) {
+    const check = checkBudget(b, undefined, usd);
+    assert.equal(check.allowed, false, `a $${usd} call ran under an unreadable cap`);
+    assert.match(check.reason ?? "", /BLOCKRUN_BUDGET_LIMIT="5,00" is not a valid USD amount/);
+    assert.match(check.reason ?? "", /No charge was made/);
+    assert.equal(reserveBudget(b, "agent-1", usd).allowed, false);
+  }
+  assert.equal(checkBudget(b, undefined, 0).allowed, true, "free calls run");
+  // Even a session limit set afterwards does not lift it: only a restart does.
+  b.limit = 100;
+  assert.equal(checkBudget(b, undefined, 0.01).allowed, false);
+});

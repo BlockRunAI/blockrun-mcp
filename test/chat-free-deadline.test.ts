@@ -64,6 +64,19 @@ mock.module("../src/utils/wallet.js", {
   },
 });
 
+// The wallet rails send every $0-estimate chat (an explicit free model,
+// mode:"free") through utils/free-chat.ts, which cannot sign a payment. These
+// suites script the free tier with fakes, so that transport is the fake too;
+// test/free-chat.test.ts pins the real one against a local server.
+mock.module("../src/utils/free-chat.js", {
+  namedExports: {
+    buildUnpaidChatClient: (_apiBase: string, ms: number) => {
+      clientTimeoutMs = ms;
+      return makeFakeClient(ms);
+    },
+  },
+});
+
 const { registerChatTool } = await import("../src/tools/chat.js");
 
 function makeHarness() {
@@ -105,7 +118,7 @@ test("paid tiers get NO deadline — a long frontier completion is the job, not 
   reset();
   const { call } = makeHarness();
   await call({ message: "hi", mode: "reasoning", max_tokens: 16, temperature: 1 });
-  assert.equal(clientTimeoutMs, undefined, "buildClientWithTimeout must not be used for paid tiers");
+  assert.equal(clientTimeoutMs, undefined, "neither the short-timeout client nor the free transport is used for paid tiers");
 });
 
 // The core regression guard. Every free model crawls past its per-model timeout,
