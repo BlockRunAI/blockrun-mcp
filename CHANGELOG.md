@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added — Google Lyria music models on `blockrun_music`
+
+- `model` now takes `google/lyria-3.5` ($0.08 a song on Solana, $0.081 on Base
+  with its $0.001 fee) and `google/lyria-3-clip` ($0.04 a 30-second clip,
+  $0.041 on Base) next to `minimax/music-2.5+`, which stays the default.
+- New optional `duration_seconds` (5-240). Lyria 3.5 follows it roughly;
+  the clip is always 30s and MiniMax always ~3 min. The price does not change.
+- The reserve is per model and per rail (`musicCost(rail, model)`), so a Lyria
+  call no longer reserves MiniMax's $0.20, and the quote guard is held to the
+  chosen model's price: a MiniMax-priced quote for a clip is refused unsigned.
+  On the account rail Lyria reserves with the 5% legacy media markup, like the
+  other media tools, because that rail cannot be probed unpaid.
+- Arc does not serve Lyria yet, so it is refused there before anything is
+  reserved or sent. `blockrun_quote` gives the same refusal and prices.
+- `npm run verify:prices` probes both Lyria models.
+
 ## 0.58.1
 
 ### Changed — @blockrun/llm 4.6.3

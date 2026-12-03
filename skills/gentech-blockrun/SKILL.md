@@ -185,7 +185,7 @@ blockrun_image({ prompt: "AI agent futuristic dashboard with neon grids" })
 # 3. Voiceover for video ($0.0535/1k chars)
 blockrun_speech({ input: "Your narration text here...", voice: "sarah" })
 
-# 4. Music track ($0.1585)
+# 4. Music track ($0.20 on MiniMax, the default; model:"google/lyria-3-clip" for a $0.04 30s clip)
 blockrun_music({ prompt: "upbeat synthwave background" })
 
 # 5. Short video clip ($0.421)

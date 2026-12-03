@@ -220,6 +220,11 @@ const PROBES: Probe[] = [
   { label: "speech seed-audio 1k chars", path: "audio/speech", body: { model: "bytedance/seed-audio-1.0", input: "x".repeat(1000), response_format: "mp3" }, expected: speechCost("bytedance/seed-audio-1.0", "x".repeat(1000)), arcExpected: speechCost("bytedance/seed-audio-1.0", "x".repeat(1000), "arc") },
   { label: "sound effect", path: "audio/sound-effects", body: { model: "elevenlabs/sound-effects", text: "rain on a tin roof", response_format: "mp3" }, expected: soundEffectCost(), arcExpected: soundEffectCost("arc") },
   { label: "music minimax-2.5+", path: "audio/generations", body: { model: "minimax/music-2.5+", prompt: "lofi", instrumental: true }, expected: musicCost("base"), arcExpected: musicCost("arc") },
+  // Lyria (added 2026-12-03): flat per song at the vendor list price. Arc does
+  // not serve it, so its Arc column reads "not served" (musicPreflight refuses
+  // it there before quoting); the wallet reserve still stands as arcExpected.
+  { label: "music lyria-3.5", path: "audio/generations", body: { model: "google/lyria-3.5", prompt: "lofi", instrumental: true }, expected: musicCost("base", "google/lyria-3.5"), arcExpected: musicCost("arc", "google/lyria-3.5") },
+  { label: "music lyria-3-clip", path: "audio/generations", body: { model: "google/lyria-3-clip", prompt: "lofi", instrumental: true }, expected: musicCost("base", "google/lyria-3-clip"), arcExpected: musicCost("arc", "google/lyria-3-clip") },
   { label: "image gpt-image-2 1024", path: "images/generations", body: { model: "openai/gpt-image-2", prompt: "a cube", size: "1024x1024" }, expected: estimateImageCost("openai/gpt-image-2", "1024x1024"), arcExpected: estimateImageCost("openai/gpt-image-2", "1024x1024", "arc") },
   // nano-banana-2 is 1024-only upstream (the gateway 400s any other size), so a
   // single probe covers its whole price surface.
