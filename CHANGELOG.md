@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.59.0
+
 ### Added — Google Lyria music models on `blockrun_music`
 
 - `model` now takes `google/lyria-3.5` ($0.08 a song on Solana, $0.081 on Base
