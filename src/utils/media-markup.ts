@@ -15,11 +15,18 @@
 //
 // The ACCOUNT rail (api.blockrun.ai) is out of scope too: enterprise prices
 // media with its own ENTERPRISE_MARGIN_PERCENT (spec §2), which the change did
-// not touch, and its last reconciled media charges carry 5% (a nano-banana
-// image settled $0.052500 on 2026-09-05; music bills $0.157500). Its routes
-// cannot be quoted without a key that would be charged, so verify:prices
-// cannot re-probe it; until one is reconciled again it keeps the markup. The
+// not touch, and its last reconciled media charges carried 5% (a nano-banana
+// image settled $0.052500 on 2026-09-05). Its routes cannot be quoted without
+// a key that would be charged, so verify:prices cannot re-probe it; until one
+// is reconciled again the non-music media estimators keep the markup. The
 // spec notes the next enterprise sync would carry the 0 across — re-check then.
+//
+// MUSIC is the exception and no longer reads this: api.blockrun.ai's
+// /v1/audio/models publishes each music price from the same calculator its
+// settle uses, and on 2026-12-03 lists the wallet list prices with no markup
+// and transaction_fee 0 (MiniMax 0.199, Lyria 0.08 / 0.04, ElevenLabs 0.0025/s).
+// The $0.157500 MiniMax charge once cited here dates from when its track was
+// $0.15 x 1.05; tools/music.ts reserves the published figures.
 //
 // No imports on purpose: the estimators that read this are pure, and several
 // test suites mock utils/wallet.js with a narrow export list.

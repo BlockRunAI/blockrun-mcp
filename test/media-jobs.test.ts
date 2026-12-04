@@ -159,7 +159,8 @@ function setAccountRail(on: boolean) {
 
 // One track's reserve on the wallet rails: $0.199 + the reserved fee. The
 // wallet gateways charge $0.20 a track (unpaid 402s 2026-12-02: 200000 micro
-// on Base, Solana and Arc); the account rail bills $0.1575 (tools/music.ts).
+// on Base, Solana and Arc); the account rail publishes and reserves $0.199
+// (tools/music.ts).
 const MUSIC_COST = withTxFee(0.199);
 const GROK = "xai/grok-imagine-video";
 const GROK_ESTIMATE = estimateVideoCost(GROK);

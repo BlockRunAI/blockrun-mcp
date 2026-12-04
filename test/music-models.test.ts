@@ -93,21 +93,24 @@ test("the reserve is per model and per rail, and covers every live quote", () =>
   assert.ok(close(musicCost("solana", "google/lyria-3.5"), 0.082));
   assert.ok(close(musicCost("base", "google/lyria-3-clip"), 0.042));
   assert.ok(close(musicCost("base", "minimax/music-2.5+"), 0.201));
-  // The account rail keeps its legacy media markup on Lyria (x1.05, ceiled to
-  // the micro like the gateway, so float drift can add one), and MiniMax's
-  // reconciled $0.1575.
-  const nearMicro = (a: number, b: number) => a >= b - 1e-9 && a - b <= 1.000001e-6;
-  assert.ok(nearMicro(musicCost("account", "google/lyria-3.5"), 0.086), String(musicCost("account", "google/lyria-3.5")));
-  assert.ok(nearMicro(musicCost("account", "google/lyria-3-clip"), 0.044), String(musicCost("account", "google/lyria-3-clip")));
-  assert.ok(close(musicCost("account", "minimax/music-2.5+"), 0.1595));
+  // The account rail reserves exactly what api.blockrun.ai publishes
+  // (2026-12-03: per_track 0.199 / 0.08 / 0.04, transaction_fee 0) — not the
+  // stale $0.1575 MiniMax figure, nor a 5% markup on Lyria.
+  assert.equal(musicCost("account", "minimax/music-2.5+"), 0.199);
+  assert.equal(musicCost("account", "google/lyria-3.5"), 0.08);
+  assert.equal(musicCost("account", "google/lyria-3-clip"), 0.04);
+  assert.ok(musicCost("account", "minimax/music-2.5+") >= 0.199, "never under the published MiniMax track");
   // No model = the default; the default's wallet reserve is still MUSIC_COST.
   assert.equal(DEFAULT_MUSIC_MODEL, "minimax/music-2.5+");
   assert.equal(musicCost("base"), MUSIC_COST);
-  // An id outside the tables reserves the dearest track any model could cost
-  // on that rail — ElevenLabs at 240 s, above MiniMax's flat track — never a
-  // cheaper one, including a prototype key and whatever duration it names.
+  // An id outside the tables reserves the dearest track any model SERVED ON
+  // THAT RAIL could cost — ElevenLabs at 240 s where it is served, MiniMax on
+  // Arc (which serves neither Lyria nor ElevenLabs) — never a cheaper one,
+  // including a prototype key and whatever duration it names.
   for (const rail of ["base", "solana", "arc", "account"]) {
-    const dearest = Math.max(musicCost(rail, "minimax/music-2.5+"), musicCost(rail, "elevenlabs/music-v2.5", 240));
+    const dearest = rail === "arc"
+      ? musicCost(rail, "minimax/music-2.5+")
+      : Math.max(musicCost(rail, "minimax/music-2.5+"), musicCost(rail, "elevenlabs/music-v2.5", 240));
     for (const model of ["minimax/music-1.5", "toString", "constructor"]) {
       assert.equal(musicCost(rail, model), dearest, `${rail} ${model}`);
       assert.equal(musicCost(rail, model, 5), dearest, `${rail} ${model} at 5s`);
@@ -115,6 +118,8 @@ test("the reserve is per model and per rail, and covers every live quote", () =>
   }
   assert.ok(close(musicCost("base", "minimax/music-1.5"), 0.602));
   assert.ok(close(musicCost("account", "minimax/music-1.5"), 0.6));
+  assert.equal(musicCost("arc", "minimax/music-1.5"), MUSIC_COST, "Arc serves only MiniMax");
+  assert.ok(close(musicCost(undefined, "minimax/music-1.5"), 0.602), "no rail = Base");
   // Live unpaid 402s, 2026-12-03: Base adds $0.001, Solana adds nothing. Each
   // must fit under its model's reserve and pass the quote guard.
   for (const [model, quotes] of [

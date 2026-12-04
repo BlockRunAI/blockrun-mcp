@@ -5,7 +5,6 @@ import { z } from "zod";
 import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
-import { mediaMarkup } from "../utils/media-markup.js";
 import type { Preflight } from "../utils/preflight.js";
 import { formatError, hasLabelledServerStatus } from "../utils/errors.js";
 import { launchTopUp } from "../utils/onramp.js";
@@ -31,19 +30,26 @@ import {
 // alike (unpaid 402s 2026-12-02: 200000 micro on all three): $0.199 + Base's
 // $0.001 fee, the "fixed final price" blockrun 87192b87 kept through the
 // 2026-11-30 markup removal (PF-12: pricePerTrack = 0.199 / (1 + MARGIN_PERCENT/100)).
-// This reserved $0.1595 — the account rail's $0.1575 plus the fee — so every
-// wallet track was reserved $0.0405 short; verify:prices did not probe audio
-// until this was found, and now does. The account rail still bills $0.157500
-// (reconciled against its ledger, utils/api-key-call.ts) and keeps that reserve.
+// This reserved $0.1595 — the account rail's old $0.1575 plus the fee — so
+// every wallet track was reserved $0.0405 short; verify:prices did not probe
+// audio until this was found, and now does.
+//
+// THE ACCOUNT RAIL reserves what api.blockrun.ai publishes, for every music
+// model. Its /v1/audio/models is built by enterprise-catalogue.ts
+// mediaCatalogueEntry from calculateAudioPrice — the same calculator its
+// quote and settle use ("not a second markup") — and on 2026-12-03 it lists
+// MiniMax per_track 0.199, Lyria 3.5 0.08, Lyria 3 Clip 0.04, ElevenLabs
+// per_second 0.0025, all with transaction_fee 0. The $0.1575 MiniMax figure
+// (reconciled on 2026-09-05, when the track was $0.15 x 1.05) and the 5%
+// legacy media markup on the Lyria rows were both stale: the MiniMax reserve
+// sat $0.0395 under the published price.
 //
 // Google Lyria (added 2026-12-03, blockrun specs/2026-12-03-music-lyria-
 // elevenlabs.md AUDIO-040, D1): vendor list price per song, no markup.
 // Unpaid 402s 2026-12-03: Solana quotes 80000 / 40000 micro (no fee); Base
 // adds its $0.001 fee ($0.081 / $0.041). withTxFee reserves the usual $0.002
-// on top of the list price, which covers both. The account rail cannot be
-// probed unpaid (scripts/verify-prices.ts); api.blockrun.ai publishes the list
-// price, and the reserve carries the account rail's legacy media markup
-// (utils/media-markup.ts) on top, the safe direction until one is reconciled.
+// on top of the list price, which covers both. The account rail reserves the
+// list price api.blockrun.ai publishes (above).
 // Arc does not serve Lyria (400 "Unknown audio model" before quoting,
 // 2026-12-03), so musicPreflight refuses it there before anything is reserved.
 //
@@ -71,14 +77,19 @@ export const MUSIC_MIN_DURATION_SECONDS = 5;
 export const MUSIC_MAX_DURATION_SECONDS = 240;
 export const MUSIC_DEFAULT_DURATION_SECONDS = 30;
 
-export const MUSIC_WALLET_COST = withTxFee(0.199);
-export const MUSIC_ACCOUNT_COST = withTxFee(0.1575);
-/** Per-track reserve by model: [wallet rails, account rail]. */
-const MUSIC_TRACK_COST: Readonly<Record<string, { wallet: number; account: number }>> = {
-  "minimax/music-2.5+": { wallet: MUSIC_WALLET_COST, account: MUSIC_ACCOUNT_COST },
-  "google/lyria-3.5": { wallet: withTxFee(0.08), account: withTxFee(0.08 * mediaMarkup("account")) },
-  "google/lyria-3-clip": { wallet: withTxFee(0.04), account: withTxFee(0.04 * mediaMarkup("account")) },
+/**
+ * Per-track list price by model: the wallet gateways' base price (Base adds
+ * its $0.001 fee, Solana none) and exactly what api.blockrun.ai publishes,
+ * with transaction_fee 0.
+ */
+const MUSIC_TRACK_PRICE_USD: Readonly<Record<string, number>> = {
+  "minimax/music-2.5+": 0.199,
+  "google/lyria-3.5": 0.08,
+  "google/lyria-3-clip": 0.04,
 };
+export const MUSIC_WALLET_COST = withTxFee(MUSIC_TRACK_PRICE_USD["minimax/music-2.5+"]);
+/** MiniMax on the account rail: the published $0.199, no fee. */
+export const MUSIC_ACCOUNT_COST = MUSIC_TRACK_PRICE_USD["minimax/music-2.5+"];
 /**
  * Per-second models: price = rate x the requested duration_seconds, in whole
  * micro-USDC per second so the product carries no float drift (2500 x 60 =
@@ -87,6 +98,13 @@ const MUSIC_TRACK_COST: Readonly<Record<string, { wallet: number; account: numbe
 const MUSIC_PER_SECOND_MICRO_USD: Readonly<Record<string, number>> = {
   [ELEVENLABS_MUSIC_MODEL]: 2500,
 };
+
+/** Whether `rail`'s gateway serves `model` (musicPreflight refuses the rest). No rail = Base. */
+function musicServedOn(model: string, rail: string = "base"): boolean {
+  if (LYRIA_MODELS.has(model)) return rail !== "arc";
+  if (model === ELEVENLABS_MUSIC_MODEL) return ELEVENLABS_MUSIC_RAILS.has(rail);
+  return true;
+}
 
 /** Whether `model` is billed per second of the requested duration_seconds. */
 export function isPerSecondMusicModel(model: string): boolean {
@@ -109,9 +127,9 @@ export function musicBilledSeconds(durationSeconds?: number | null): number {
  * What one track of `model` reserves on `rail` ("account" or a wallet chain),
  * for `durationSeconds` where the model is priced per second (flat-per-track
  * models ignore it). An id outside the tables (a handler driven without its
- * schema) reserves the dearest track any model could cost on that rail —
- * MiniMax's flat track or ElevenLabs at 240 s, whichever is higher — never a
- * cheaper one.
+ * schema) reserves the dearest track any model SERVED ON THAT RAIL could cost
+ * — ElevenLabs at 240 s where it is served, MiniMax's flat track on Arc —
+ * never a cheaper one.
  */
 export function musicCost(rail?: string, model: string = DEFAULT_MUSIC_MODEL, durationSeconds?: number | null): number {
   if (isPerSecondMusicModel(model)) {
@@ -120,13 +138,12 @@ export function musicCost(rail?: string, model: string = DEFAULT_MUSIC_MODEL, du
     // rails reserve withTxFee's headroom over Base's $0.001 (Solana adds none).
     return rail === "account" ? baseUsd : withTxFee(baseUsd);
   }
-  if (Object.hasOwn(MUSIC_TRACK_COST, model)) {
-    const row = MUSIC_TRACK_COST[model];
-    return rail === "account" ? row.account : row.wallet;
+  if (Object.hasOwn(MUSIC_TRACK_PRICE_USD, model)) {
+    const price = MUSIC_TRACK_PRICE_USD[model];
+    return rail === "account" ? price : withTxFee(price);
   }
   return Math.max(
-    musicCost(rail, DEFAULT_MUSIC_MODEL),
-    musicCost(rail, ELEVENLABS_MUSIC_MODEL, MUSIC_MAX_DURATION_SECONDS),
+    ...MUSIC_MODELS.filter((m) => musicServedOn(m, rail)).map((m) => musicCost(rail, m, MUSIC_MAX_DURATION_SECONDS)),
   );
 }
 /** The default model's wallet-rail reserve (Base / Solana / Arc) at its flat per-track price. */
@@ -272,7 +289,7 @@ so a job that later fails or outlives the poll budget is still charged — the
 error text says so and names the job, which stays claimable for ~48h.
 
 Models:
-- minimax/music-2.5+ (default): $0.20 per track ($0.1575 account rail). ~3 min song, 1-3 min to make.
+- minimax/music-2.5+ (default): $0.20 per track ($0.199 account rail). ~3 min song, 1-3 min to make.
 - google/lyria-3.5: $0.081 per track Base, $0.08 Solana/account. Length follows duration_seconds roughly; ~15-60s to make; returns timestamped lyrics.
 - google/lyria-3-clip: $0.041 per track Base, $0.04 Solana/account. Always 30s; ~15s to make.
 - elevenlabs/music-v2.5: $0.0025 per second of duration_seconds (default 30s = $0.075; Base adds $0.001). Exactly the length asked for; ~3-7s to make. No lyrics — describe the song in the prompt.

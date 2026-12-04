@@ -12,10 +12,22 @@
   durationSeconds)`): the wallet rails reserve the per-second price plus the
   usual $0.002 fee headroom, the account rail what api.blockrun.ai publishes
   (no fee). The quote guard is held to that per-duration price, so a quote for
-  a longer track than the one asked for is refused unsigned. The handler always
-  sends the length it priced, so an omitted `duration_seconds` is sent as 30.
-- An unknown model id now reserves the dearest possible track (ElevenLabs at
-  240 s, $0.602 on a wallet rail) instead of MiniMax's $0.201.
+  a far longer track than the one asked for (past the guard's 1.5x / +$0.02
+  tolerance) is refused unsigned. The handler always sends the length it
+  priced, so an omitted `duration_seconds` is sent as 30.
+- An unknown model id now reserves the dearest track a model served on that
+  rail could cost (ElevenLabs at 240 s: $0.602 on Base/Solana, $0.60 on the
+  account rail; MiniMax's $0.201 on Arc, which serves neither Lyria nor
+  ElevenLabs) instead of MiniMax's $0.201 everywhere.
+
+### Fixed — account-rail music reserves follow what api.blockrun.ai publishes
+
+- MiniMax reserved $0.1595 on the account rail (the $0.1575 reconciled in
+  September plus the fee) while api.blockrun.ai publishes $0.199 with
+  transaction_fee 0, so every account-rail track was reserved $0.0395 short.
+  It now reserves $0.199. The Lyria rows drop the 5% legacy media markup they
+  carried "until reconciled": api.blockrun.ai publishes $0.08 / $0.04 from the
+  same calculator its settle uses, with no markup and no fee.
 - ElevenLabs does not take lyrics: `lyrics` with it is refused before anything
   is reserved or sent. It is not served on Arc, so it is refused there too.
   `blockrun_quote` gives the same refusals and prices, and notes the length.

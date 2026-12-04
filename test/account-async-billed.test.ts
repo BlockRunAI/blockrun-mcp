@@ -70,7 +70,8 @@ mock.module("@blockrun/llm", {
 const { registerVideoTool } = await import("../src/tools/video.js");
 const { registerMusicTool } = await import("../src/tools/music.js");
 const { withTxFee } = await import("../src/utils/tx-fee.js");
-const MUSIC_COST = withTxFee(0.1575);
+// MiniMax's account-rail reserve: the $0.199 api.blockrun.ai publishes, no fee.
+const MUSIC_COST = 0.199;
 
 // A movable clock: jumping it past the poll deadline inside the submit response
 // skips the while-loop entirely, so the deadline path runs with no 5s sleep.
