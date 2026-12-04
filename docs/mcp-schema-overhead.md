@@ -17,9 +17,9 @@ by `test/schema-tokens.test.ts` (last: 2026-12-03, the Lyria music models and `d
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 21 | 15,427 |
+| `full` *(default)* | 21 | 15,525 |
 | `trading` | 9 | 5,871 |
-| `media` | 9 | 8,016 |
+| `media` | 9 | 8,114 |
 | `research` | 6 | 3,073 |
 | `chat` | 4 | 2,421 |
 

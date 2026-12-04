@@ -225,6 +225,16 @@ const PROBES: Probe[] = [
   // it there before quoting); the wallet reserve still stands as arcExpected.
   { label: "music lyria-3.5", path: "audio/generations", body: { model: "google/lyria-3.5", prompt: "lofi", instrumental: true }, expected: musicCost("base", "google/lyria-3.5"), arcExpected: musicCost("arc", "google/lyria-3.5") },
   { label: "music lyria-3-clip", path: "audio/generations", body: { model: "google/lyria-3-clip", prompt: "lofi", instrumental: true }, expected: musicCost("base", "google/lyria-3-clip"), arcExpected: musicCost("arc", "google/lyria-3-clip") },
+  // ElevenLabs Music v2.5 (added 2026-12-03): per SECOND of the requested
+  // duration_seconds, so pin both ends of the price surface — the gateway's
+  // default length and the 240 s ceiling. Not served on Arc (musicPreflight
+  // refuses it there); the wallet reserve stands as arcExpected.
+  ...([30, 240] as const).map((seconds) => ({
+    label: `music elevenlabs-v2.5 ${seconds}s`,
+    path: "audio/generations",
+    body: { model: "elevenlabs/music-v2.5", prompt: "lofi", instrumental: true, duration_seconds: seconds },
+    expected: musicCost("base", "elevenlabs/music-v2.5", seconds), arcExpected: musicCost("arc", "elevenlabs/music-v2.5", seconds),
+  })),
   { label: "image gpt-image-2 1024", path: "images/generations", body: { model: "openai/gpt-image-2", prompt: "a cube", size: "1024x1024" }, expected: estimateImageCost("openai/gpt-image-2", "1024x1024"), arcExpected: estimateImageCost("openai/gpt-image-2", "1024x1024", "arc") },
   // nano-banana-2 is 1024-only upstream (the gateway 400s any other size), so a
   // single probe covers its whole price surface.

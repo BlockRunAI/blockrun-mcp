@@ -44,7 +44,7 @@ claude mcp add blockrun -s user -- npx -y @blockrun/mcp@latest
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/context-cost-dark.svg">
-    <img src="assets/context-cost.svg" width="620" alt="Context cost: 15.4K tokens, 8% of a 200K context window, charged every turn whether or not you call a tool. 5.9K with --profile trading, 62% less.">
+    <img src="assets/context-cost.svg" width="620" alt="Context cost: 15.5K tokens, 8% of a 200K context window, charged every turn whether or not you call a tool. 5.9K with --profile trading, 62% less.">
   </picture>
 </div>
 
@@ -252,9 +252,9 @@ Package managers have shown install size for decades. Almost no MCP server shows
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 21 | 15,427 |
+| `full` *(default)* | 21 | 15,525 |
 | `trading` | 9 | 5,871 |
-| `media` | 9 | 8,016 |
+| `media` | 9 | 8,114 |
 | `research` | 6 | 3,073 |
 | `chat` | 4 | 2,421 |
 
@@ -373,7 +373,7 @@ npx -y @blockrun/mcp@latest skills install --to ~/.codex/skills
 | `blockrun_image` | Generate: openai/gpt-image-2, gpt-image-1, google/nano-banana(-2/-2-lite/-2.1/-pro), xai/grok-imagine-image(-pro), zai/cogview-4, bytedance/seedream-5-pro. Edit: img2img, inpaint, fusion. | $0.015–0.56 |
 | `blockrun_video` | xAI Grok Imagine Video 1.0/1.5 + ByteDance Seedance 1.5/2.0-mini/2.0-fast/2.0/2.5 (720p + audio; 4K on 2.0, up to 30s on 2.5); RealFace asset → real-person video; [reference images, video and audio](docs/seedance-capabilities.md) on the account rail | $0.053–0.32/sec charged; reference clips billed at the model's ceiling (15.2s on 2.0, 30.2s on 2.5) |
 | `blockrun_realface` | Enroll a real person (phone liveness) or AI character (Virtual Portrait) as a `ta_xxxx` asset for Seedance 2.0 / 2.0-fast / 2.0-mini video (not 2.5) | free; $0.01 to enroll |
-| `blockrun_music` | Music generation: MiniMax (default), Google Lyria 3.5, Lyria 3 Clip | per track |
+| `blockrun_music` | Music generation: MiniMax (default), Google Lyria 3.5, Lyria 3 Clip, ElevenLabs Music v2.5 (no lyrics) | per track; ElevenLabs per second |
 | `blockrun_speech` | ElevenLabs TTS (Flash/Turbo/Multilingual/v3, 8 voices) + ByteDance Seed Audio (prompt-directed) + cinematic sound effects; free voice listing | $0.05–0.10/1k chars |
 | `blockrun_price` | Pyth-backed realtime + OHLC — crypto / FX / commodity, plus the ticker catalog for 12 equity markets (equity quotes withdrawn 2026-09-05) | free |
 | `blockrun_markets` | Polymarket (markets, candles, trades, orderbooks, leaderboards, smart-wallet PnL/clusters, UMA oracle), Kalshi, Limitless, Opinion, Predict.Fun, dFlow, Binance Futures, cross-platform search | $0.0075 + fee/query |

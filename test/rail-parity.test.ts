@@ -220,8 +220,9 @@ const ROWS: Array<{
   /**
    * What it reserves on the account rail. Media differs there since
    * 2026-11-30: Base and Solana dropped the 5% media markup (blockrun
-   * 87192b87) and the account rail did not (utils/media-markup.ts); music's
-   * $0.20 wallet price is $0.1575 on the account rail (tools/music.ts).
+   * 87192b87) and the account rail did not (utils/media-markup.ts). Music
+   * reserves what api.blockrun.ai publishes: MiniMax $0.199, no fee
+   * (tools/music.ts).
    */
   accountReserve: number;
   /** The Base wire after the paid request has been sent and dropped. */
