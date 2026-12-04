@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.60.0
+
 ### Added — ElevenLabs Music v2.5 on `blockrun_music`
 
 - `model` now takes `elevenlabs/music-v2.5`, priced **per second** of the
