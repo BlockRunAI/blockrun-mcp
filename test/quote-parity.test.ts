@@ -58,7 +58,7 @@ const { resetAuthCache } = await import("../src/utils/auth.js");
 const { delegateAgent, quoteToleranceCeiling } = await import("../src/utils/budget.js");
 const { registerChatTool } = await import("../src/tools/chat.js");
 const { registerImageTool } = await import("../src/tools/image.js");
-const { registerMusicTool, MUSIC_COST } = await import("../src/tools/music.js");
+const { registerMusicTool, MUSIC_COST, musicCost } = await import("../src/tools/music.js");
 const { registerSpeechTool } = await import("../src/tools/speech.js");
 const { registerVideoTool } = await import("../src/tools/video.js");
 const { registerRealfaceTool } = await import("../src/tools/realface.js");
@@ -221,6 +221,11 @@ const CASES: Array<{ tool: string; label: string; args: Record<string, unknown> 
   // Lyria: priced per model; refused on Arc (not served there) before the gate.
   { tool: "blockrun_music", label: "lyria 3.5 with a length", args: { prompt: "pop", model: "google/lyria-3.5", duration_seconds: 120 } },
   { tool: "blockrun_music", label: "lyria 3 clip", args: { prompt: "jingle", model: "google/lyria-3-clip" } },
+  // ElevenLabs: priced per requested second; refused on Arc, and with lyrics on every rail.
+  { tool: "blockrun_music", label: "elevenlabs default length", args: { prompt: "lo-fi", model: "elevenlabs/music-v2.5" } },
+  { tool: "blockrun_music", label: "elevenlabs 60s", args: { prompt: "lo-fi", model: "elevenlabs/music-v2.5", duration_seconds: 60 } },
+  { tool: "blockrun_music", label: "elevenlabs 240s with vocals", args: { prompt: "pop", model: "elevenlabs/music-v2.5", instrumental: false, duration_seconds: 240 } },
+  { tool: "blockrun_music", label: "elevenlabs with lyrics", args: { prompt: "pop", model: "elevenlabs/music-v2.5", instrumental: false, lyrics: "la la" } },
   // speech
   { tool: "blockrun_speech", label: "defaults", args: { input: "Hello there, world." } },
   { tool: "blockrun_speech", label: "seed-audio CJK", args: { input: "你好世界，这是一个测试。", model: "bytedance/seed-audio-1.0" } },
@@ -318,6 +323,26 @@ test("the rail-dependent estimate follows the rail: Arc search bills per source"
   const account = await at("account");
   assert.equal(base, account, "Base and the account rail reserve the flat price");
   assert.ok(arc! > base! * 5, `Arc's per-source reserve (${arc}) is the 20-source charge, not the flat ${base}`);
+});
+
+test("ElevenLabs music: quote and handler agree on the per-second reserve at every length, on every rail that serves it", async () => {
+  for (const rail of ["base", "solana", "account"] as Rail[]) {
+    useRail(rail);
+    try {
+      const seen = new Set<number>();
+      for (const d of [5, 30, 61, 240]) {
+        const r = await assertParity("blockrun_music", { prompt: "x", model: "elevenlabs/music-v2.5", duration_seconds: d }, rail, `elevenlabs ${d}s`);
+        assert.equal(r.reserved, musicCost(rail, "elevenlabs/music-v2.5", d), `${rail} ${d}s`);
+        seen.add(r.reserved!);
+      }
+      assert.equal(seen.size, 4, `${rail}: the reserve moves with the length`);
+      const dflt = await assertParity("blockrun_music", { prompt: "x", model: "elevenlabs/music-v2.5" }, rail, "elevenlabs default");
+      assert.equal(dflt.reserved, musicCost(rail, "elevenlabs/music-v2.5", 30), `${rail}: no length = the gateway's 30 s`);
+    } finally {
+      delete process.env.BLOCKRUN_API_KEY;
+      resetAuthCache();
+    }
+  }
 });
 
 test("defaults are the schema's: omitted args quote what the default call reserves", async () => {

@@ -102,7 +102,7 @@ Deeper wallet, budget and x402 mechanics — including calling the HTTP API dire
 | Make an image | `blockrun_image` | Also `/edit` for changes to an existing image |
 | Make a video | `blockrun_video` | Async — may answer "pending" with a `job_id`; collect it with `blockrun_jobs` |
 | Video of one *specific* real person | `blockrun_realface` | Enroll a face, then pass `real_face_asset_id` to `blockrun_video` |
-| Make music | `blockrun_music` | MiniMax full songs (default), `google/lyria-3.5` songs, or 30s `google/lyria-3-clip` clips; same `job_id` / `blockrun_jobs` flow as video |
+| Make music | `blockrun_music` | MiniMax full songs (default), `google/lyria-3.5` songs, 30s `google/lyria-3-clip` clips, or `elevenlabs/music-v2.5` at exactly `duration_seconds` (priced per second, no lyrics, not on Arc); same `job_id` / `blockrun_jobs` flow as video |
 | Collect a pending video / music job | `blockrun_jobs` | Free, never charges. Omit `job_id` to list this session's jobs |
 | Speak text aloud | `blockrun_speech` | Also sound effects |
 | "What just happened" — news, live web | `blockrun_search` | Freshest; flat $0.08 per call |

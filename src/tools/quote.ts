@@ -37,7 +37,7 @@ import { chatReserveUsd } from "./chat.js";
 import { CHAT_PLATFORM_FEE_PERCENT } from "../utils/constants.js";
 import { isAnthropicModel } from "./chat-anthropic.js";
 import { imagePreflight } from "./image.js";
-import { musicPreflight } from "./music.js";
+import { isPerSecondMusicModel, musicBilledSeconds, musicPreflight } from "./music.js";
 import { speechPreflight } from "./speech.js";
 import { videoPreflight } from "./video.js";
 import { realfacePreflight } from "./realface.js";
@@ -171,13 +171,18 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
 
   music: (a, rail) => {
     // The handler's own preflight (src/tools/music.ts): the schema defaults
-    // instrumental to true, so lyrics alone are refused; Lyria is refused on
-    // Arc; the reserve is per model and rail.
+    // instrumental to true, so lyrics alone are refused; Lyria and ElevenLabs
+    // are refused on Arc, and lyrics on ElevenLabs; the reserve is per model,
+    // per rail and, for ElevenLabs, per requested second.
     const pre = musicPreflight(a as Parameters<typeof musicPreflight>[0], rail);
     if (!pre.ok) return { kind: "refused", reason: pre.reason };
+    const notes = isPerSecondMusicModel(pre.model)
+      ? [`${pre.model} is priced per second of the requested length: ${musicBilledSeconds(a.duration_seconds)}s here${a.duration_seconds === undefined ? " (the default)" : ""}.`]
+      : undefined;
     return {
       kind: "priced",
       usd: pre.usd,
+      ...(notes ? { notes } : {}),
       billing:
         rail === "account"
           ? "Billed to your BlockRun credit when the gateway ACCEPTS the job: a job that later fails or outlives the poll budget is still charged (the error names it; claimable ~48h)."

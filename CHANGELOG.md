@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added — ElevenLabs Music v2.5 on `blockrun_music`
+
+- `model` now takes `elevenlabs/music-v2.5`, priced **per second** of the
+  requested `duration_seconds` (5-240, default 30): $0.0025 a second on Solana
+  and the account rail, plus Base's $0.001 fee ($0.151 for 60s on Base). It
+  returns exactly the length asked for, typically in 3-7 seconds.
+- The reserve is per model and per duration (`musicCost(rail, model,
+  durationSeconds)`): the wallet rails reserve the per-second price plus the
+  usual $0.002 fee headroom, the account rail what api.blockrun.ai publishes
+  (no fee). The quote guard is held to that per-duration price, so a quote for
+  a longer track than the one asked for is refused unsigned. The handler always
+  sends the length it priced, so an omitted `duration_seconds` is sent as 30.
+- An unknown model id now reserves the dearest possible track (ElevenLabs at
+  240 s, $0.602 on a wallet rail) instead of MiniMax's $0.201.
+- ElevenLabs does not take lyrics: `lyrics` with it is refused before anything
+  is reserved or sent. It is not served on Arc, so it is refused there too.
+  `blockrun_quote` gives the same refusals and prices, and notes the length.
+- `npm run verify:prices` probes it at 30 s and 240 s.
+
 ## 0.59.0
 
 ### Added — Google Lyria music models on `blockrun_music`

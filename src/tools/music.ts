@@ -46,32 +46,90 @@ import {
 // (utils/media-markup.ts) on top, the safe direction until one is reconciled.
 // Arc does not serve Lyria (400 "Unknown audio model" before quoting,
 // 2026-12-03), so musicPreflight refuses it there before anything is reserved.
-export const MUSIC_MODELS = ["minimax/music-2.5+", "google/lyria-3.5", "google/lyria-3-clip"] as const;
+//
+// ElevenLabs Music v2.5 (added 2026-12-03): the first PER-SECOND music model.
+// The gateways bill $0.0025 x duration_seconds — the length REQUESTED, which is
+// also exactly the length returned (int 5-240, default 30 when omitted).
+// Unpaid 402s 2026-12-03 at duration_seconds 60: Base 151000 micro ($0.15 +
+// its $0.001 fee), Solana 150000 (no fee). The wallet reserve is the per-second
+// price + withTxFee's $0.002, like the Lyria rows. api.blockrun.ai publishes
+// per_second 0.0025 with transaction_fee 0, and that is the account reserve.
+// Served on Base, Solana and the account rail only — Arc (and any rail not in
+// ELEVENLABS_MUSIC_RAILS) is refused in musicPreflight before anything is
+// reserved. It does NOT take lyrics (the gateway 400s them before the 402), so
+// musicPreflight refuses lyrics for it too, also before any reservation.
+export const ELEVENLABS_MUSIC_MODEL = "elevenlabs/music-v2.5";
+export const MUSIC_MODELS = ["minimax/music-2.5+", "google/lyria-3.5", "google/lyria-3-clip", ELEVENLABS_MUSIC_MODEL] as const;
 export type MusicModel = (typeof MUSIC_MODELS)[number];
 /** The default stays MiniMax (spec D5): switching it would silently change old callers' price and output. */
 export const DEFAULT_MUSIC_MODEL: MusicModel = "minimax/music-2.5+";
 const LYRIA_MODELS: ReadonlySet<string> = new Set(["google/lyria-3.5", "google/lyria-3-clip"]);
+/** The rails whose gateway serves ElevenLabs Music: blockrun.ai, sol.blockrun.ai, api.blockrun.ai. */
+const ELEVENLABS_MUSIC_RAILS: ReadonlySet<string> = new Set(["base", "solana", "account"]);
+/** The gateway's duration_seconds bounds (schema below) and its default when the field is omitted. */
+export const MUSIC_MIN_DURATION_SECONDS = 5;
+export const MUSIC_MAX_DURATION_SECONDS = 240;
+export const MUSIC_DEFAULT_DURATION_SECONDS = 30;
 
 export const MUSIC_WALLET_COST = withTxFee(0.199);
 export const MUSIC_ACCOUNT_COST = withTxFee(0.1575);
 /** Per-track reserve by model: [wallet rails, account rail]. */
-const MUSIC_TRACK_COST: Readonly<Record<MusicModel, { wallet: number; account: number }>> = {
+const MUSIC_TRACK_COST: Readonly<Record<string, { wallet: number; account: number }>> = {
   "minimax/music-2.5+": { wallet: MUSIC_WALLET_COST, account: MUSIC_ACCOUNT_COST },
   "google/lyria-3.5": { wallet: withTxFee(0.08), account: withTxFee(0.08 * mediaMarkup("account")) },
   "google/lyria-3-clip": { wallet: withTxFee(0.04), account: withTxFee(0.04 * mediaMarkup("account")) },
 };
 /**
- * What one track of `model` reserves on `rail` ("account" or a wallet chain).
- * An id outside the table (a handler driven without its schema) reserves the
- * dearest track, never a cheaper one.
+ * Per-second models: price = rate x the requested duration_seconds, in whole
+ * micro-USDC per second so the product carries no float drift (2500 x 60 =
+ * 150000 micro, exactly the Solana quote).
  */
-export function musicCost(rail?: string, model: string = DEFAULT_MUSIC_MODEL): number {
-  const row = Object.hasOwn(MUSIC_TRACK_COST, model)
-    ? MUSIC_TRACK_COST[model as MusicModel]
-    : MUSIC_TRACK_COST[DEFAULT_MUSIC_MODEL];
-  return rail === "account" ? row.account : row.wallet;
+const MUSIC_PER_SECOND_MICRO_USD: Readonly<Record<string, number>> = {
+  [ELEVENLABS_MUSIC_MODEL]: 2500,
+};
+
+/** Whether `model` is billed per second of the requested duration_seconds. */
+export function isPerSecondMusicModel(model: string): boolean {
+  return Object.hasOwn(MUSIC_PER_SECOND_MICRO_USD, model);
 }
-/** The default model's wallet-rail reserve, the largest in the table (Base / Solana / Arc). */
+
+/**
+ * The seconds a per-second model bills: the requested duration_seconds, the
+ * gateway's default 30 when omitted. Anything the schema would refuse (a
+ * handler driven without it) is priced at the longest track rather than a
+ * shorter one — fail closed, never under-reserve.
+ */
+export function musicBilledSeconds(durationSeconds?: number | null): number {
+  if (durationSeconds === undefined || durationSeconds === null) return MUSIC_DEFAULT_DURATION_SECONDS;
+  if (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds)) return MUSIC_MAX_DURATION_SECONDS;
+  return Math.min(MUSIC_MAX_DURATION_SECONDS, Math.max(MUSIC_MIN_DURATION_SECONDS, Math.ceil(durationSeconds)));
+}
+
+/**
+ * What one track of `model` reserves on `rail` ("account" or a wallet chain),
+ * for `durationSeconds` where the model is priced per second (flat-per-track
+ * models ignore it). An id outside the tables (a handler driven without its
+ * schema) reserves the dearest track any model could cost on that rail —
+ * MiniMax's flat track or ElevenLabs at 240 s, whichever is higher — never a
+ * cheaper one.
+ */
+export function musicCost(rail?: string, model: string = DEFAULT_MUSIC_MODEL, durationSeconds?: number | null): number {
+  if (isPerSecondMusicModel(model)) {
+    const baseUsd = (MUSIC_PER_SECOND_MICRO_USD[model] * musicBilledSeconds(durationSeconds)) / 1e6;
+    // The account rail publishes no transaction fee on this model; the wallet
+    // rails reserve withTxFee's headroom over Base's $0.001 (Solana adds none).
+    return rail === "account" ? baseUsd : withTxFee(baseUsd);
+  }
+  if (Object.hasOwn(MUSIC_TRACK_COST, model)) {
+    const row = MUSIC_TRACK_COST[model];
+    return rail === "account" ? row.account : row.wallet;
+  }
+  return Math.max(
+    musicCost(rail, DEFAULT_MUSIC_MODEL),
+    musicCost(rail, ELEVENLABS_MUSIC_MODEL, MUSIC_MAX_DURATION_SECONDS),
+  );
+}
+/** The default model's wallet-rail reserve (Base / Solana / Arc) at its flat per-track price. */
 export const MUSIC_COST = MUSIC_WALLET_COST;
 
 /**
@@ -79,12 +137,18 @@ export const MUSIC_COST = MUSIC_WALLET_COST;
  * answers without spending, and the reserve. blockrun_quote calls this too.
  */
 export function musicPreflight(
-  args: { model?: string; instrumental?: boolean; lyrics?: string },
+  args: { model?: string; instrumental?: boolean; lyrics?: string; duration_seconds?: number },
   rail: string = activeRail(),
 ): Preflight<{ model: string }> {
   const model = args.model || DEFAULT_MUSIC_MODEL;
   if (args.instrumental && args.lyrics?.trim()) {
     return { ok: false, reason: "Cannot specify lyrics when instrumental is true" };
+  }
+  if (model === ELEVENLABS_MUSIC_MODEL && args.lyrics?.trim()) {
+    return {
+      ok: false,
+      reason: `${model} does not take lyrics — describe the song (style, mood, vocals, what it is about) in the prompt, or use a model that takes lyrics (minimax/music-2.5+, google/lyria-3.5). No payment was taken.`,
+    };
   }
   if (rail === "arc" && LYRIA_MODELS.has(model)) {
     return {
@@ -92,16 +156,25 @@ export function musicPreflight(
       reason: `${model} is not served on Arc yet — arc.blockrun.ai refuses it before quoting. Use minimax/music-2.5+ on Arc, or switch to Base or Solana (blockrun_wallet action:"chain"). No payment was taken.`,
     };
   }
-  return { ok: true, usd: musicCost(rail, model), model };
+  if (model === ELEVENLABS_MUSIC_MODEL && !ELEVENLABS_MUSIC_RAILS.has(rail)) {
+    return {
+      ok: false,
+      reason: `${model} is not served on ${rail === "arc" ? "Arc" : rail} — only blockrun.ai (Base), sol.blockrun.ai (Solana) and the account rail serve it. Use minimax/music-2.5+ here, or switch to Base or Solana (blockrun_wallet action:"chain"). No payment was taken.`,
+    };
+  }
+  return { ok: true, usd: musicCost(rail, model, args.duration_seconds), model };
 }
 
 /** What the result says when the gateway reports no duration. */
-function fallbackDuration(model: string): string {
+function fallbackDuration(model: string, durationSeconds?: number): string {
+  // ElevenLabs returns exactly the length requested (and billed).
+  if (isPerSecondMusicModel(model)) return `${musicBilledSeconds(durationSeconds)}s`;
   if (model === "google/lyria-3-clip") return "~30s";
   if (model === "google/lyria-3.5") return "not reported";
   return "~3 min";
 }
-// Async slow-path polling. MiniMax music takes 1-3 min, Lyria ~15-60s: fast
+// Async slow-path polling. MiniMax music takes 1-3 min, Lyria ~15-60s,
+// ElevenLabs ~3-7s: fast
 // tracks complete inline (200), slower ones return 202 + poll_url and we poll
 // like blockrun_video.
 const MUSIC_POLL_INTERVAL_MS = 5_000;
@@ -150,6 +223,7 @@ function musicResult(
   billedUsd: number,
   txHash: string | null | undefined,
   estimated: boolean,
+  requestedSeconds?: number,
 ) {
   const cost = estimated
     ? `Cost: ~$${billedUsd.toFixed(4)} (estimated — billed to your BlockRun account at exact usage; see https://user.blockrun.ai/dashboard/activity)`
@@ -157,7 +231,7 @@ function musicResult(
   const lines = [
     `🎵 Track ready!`,
     `URL: ${track.url}`,
-    `Duration: ${track.duration_seconds ? `${track.duration_seconds}s` : fallbackDuration(model)}`,
+    `Duration: ${track.duration_seconds ? `${track.duration_seconds}s` : fallbackDuration(model, requestedSeconds)}`,
     `Model: ${model}`,
     cost,
     ...(track.lyrics ? [`Lyrics: ${track.lyrics.slice(0, 200)}${track.lyrics.length > 200 ? "..." : ""}`] : []),
@@ -197,11 +271,12 @@ Solana and on the account rail the job is billed when the gateway ACCEPTS it,
 so a job that later fails or outlives the poll budget is still charged — the
 error text says so and names the job, which stays claimable for ~48h.
 
-Models, flat per track:
-- minimax/music-2.5+ (default): $0.20 ($0.1575 account rail). ~3 min song, 1-3 min to make.
-- google/lyria-3.5: $0.081 Base, $0.08 Solana/account. Length follows duration_seconds roughly; ~15-60s to make; returns timestamped lyrics.
-- google/lyria-3-clip: $0.041 Base, $0.04 Solana/account. Always 30s; ~15s to make.
-Lyria is not on Arc. A prompt refused by content policy gets 400 content_policy_violation, not charged.
+Models:
+- minimax/music-2.5+ (default): $0.20 per track ($0.1575 account rail). ~3 min song, 1-3 min to make.
+- google/lyria-3.5: $0.081 per track Base, $0.08 Solana/account. Length follows duration_seconds roughly; ~15-60s to make; returns timestamped lyrics.
+- google/lyria-3-clip: $0.041 per track Base, $0.04 Solana/account. Always 30s; ~15s to make.
+- elevenlabs/music-v2.5: $0.0025 per second of duration_seconds (default 30s = $0.075; Base adds $0.001). Exactly the length asked for; ~3-7s to make. No lyrics — describe the song in the prompt.
+Lyria and ElevenLabs are not on Arc. A prompt refused by content policy gets 400 content_policy_violation, not charged.
 
 Returns a permanent BlockRun-hosted URL.`,
       annotations: TOOL_ANNOTATIONS.generative,
@@ -215,7 +290,7 @@ Returns a permanent BlockRun-hosted URL.`,
         // instrumental:true, so every default call to it would 400. Old callers
         // pinned to "minimax/music-2.5" are remapped to 2.5+ server-side anyway.
         model: z.enum(MUSIC_MODELS).optional().default(DEFAULT_MUSIC_MODEL).describe("Music model"),
-        duration_seconds: z.number().int().min(5).max(240).optional().describe("Target length in seconds; only Lyria 3.5 follows it (roughly). Price unchanged."),
+        duration_seconds: z.number().int().min(MUSIC_MIN_DURATION_SECONDS).max(MUSIC_MAX_DURATION_SECONDS).optional().describe("Target length in seconds. elevenlabs/music-v2.5 returns exactly this and is billed on it (default 30); Lyria 3.5 follows it roughly; the per-track models' price is unchanged."),
         agent_id: z.string().optional().describe("Agent identifier for budget tracking and enforcement."),
         wait_seconds: z.number().int().min(0).max(MUSIC_MAX_WAIT_SECONDS).optional().describe("Seconds to wait for the result before answering \"pending\" with a job_id (default 50, under the ~60s timeout many MCP clients apply). The job runs on either way; collect it with blockrun_jobs."),
       },
@@ -228,7 +303,7 @@ Returns a permanent BlockRun-hosted URL.`,
       // wording) and the booking all use this rail; re-reading it after the
       // dialog let a concurrent chain switch price one rail and pay another.
       const callRail = activeRail();
-      const pre = musicPreflight({ model, instrumental, lyrics }, callRail);
+      const pre = musicPreflight({ model, instrumental, lyrics, duration_seconds }, callRail);
       const trackCost = pre.ok ? pre.usd : 0;
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
@@ -309,6 +384,11 @@ Returns a permanent BlockRun-hosted URL.`,
         const body: Record<string, unknown> = { model, prompt, instrumental };
         if (lyrics?.trim()) body.lyrics = lyrics.trim();
         if (duration_seconds !== undefined) body.duration_seconds = duration_seconds;
+        // A per-second model is billed on the length it is asked for. Send the
+        // length the reserve was priced on, so an omitted field cannot be
+        // billed on a gateway default that moved after this reserve was built.
+        const requestedSeconds = isPerSecondMusicModel(model) ? musicBilledSeconds(duration_seconds) : duration_seconds;
+        if (isPerSecondMusicModel(model)) body.duration_seconds = requestedSeconds;
 
         // ---- Rail 1: account API key. No quote, no signature, no expiry. ----
         if (pinned.rail === "account") {
@@ -329,7 +409,7 @@ Returns a permanent BlockRun-hosted URL.`,
           const t = (data as { data?: Array<{ url: string; duration_seconds?: number; lyrics?: string }> }).data?.[0];
           if (!t?.url) throw new Error("Completed response missing track URL");
           // Estimated only when the rail gave us nothing to settle against.
-          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? trackCost, txHash, paidUsd === null);
+          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? trackCost, txHash, paidUsd === null, requestedSeconds);
         }
 
         // ---- Rail 2: Solana wallet. Same reusable helper blockrun_video uses. ----
@@ -386,7 +466,7 @@ Returns a permanent BlockRun-hosted URL.`,
           book(paidUsd);
           const t = (data as { data?: Array<{ url: string; duration_seconds?: number; lyrics?: string }> }).data?.[0];
           if (!t?.url) throw new Error("Completed Solana response missing track URL");
-          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? trackCost, txHash, false);
+          return musicResult(t, (data as { model?: string }).model || model, paidUsd ?? trackCost, txHash, false, requestedSeconds);
         }
 
         // ---- Rail 3: Base wallet. The original EIP-3009 402 flow. ----
@@ -620,7 +700,7 @@ Returns a permanent BlockRun-hosted URL.`,
         // moment settlement was observed.
         if (!spendBooked) book(quotedUsd);
 
-        return musicResult(track, modelReturned || model, billedUsd, txHash, false);
+        return musicResult(track, modelReturned || model, billedUsd, txHash, false, requestedSeconds);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         const reclaim = jobId ? ` The finished job stays claimable on the gateway for ~48h (job ${jobId}); re-running blockrun_music would start and charge a new job.` : "";
