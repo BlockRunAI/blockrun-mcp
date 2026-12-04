@@ -37,7 +37,7 @@ import { chatReserveUsd } from "./chat.js";
 import { CHAT_PLATFORM_FEE_PERCENT } from "../utils/constants.js";
 import { isAnthropicModel } from "./chat-anthropic.js";
 import { imagePreflight } from "./image.js";
-import { musicCost } from "./music.js";
+import { musicPreflight } from "./music.js";
 import { speechPreflight } from "./speech.js";
 import { videoPreflight } from "./video.js";
 import { realfacePreflight } from "./realface.js";
@@ -170,14 +170,14 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
   },
 
   music: (a, rail) => {
-    // Mirrors the handler's one pre-gate refusal (src/tools/music.ts): the
-    // schema defaults instrumental to true, so lyrics alone are refused.
-    if (a.instrumental && typeof a.lyrics === "string" && a.lyrics.trim()) {
-      return { kind: "refused", reason: "Cannot specify lyrics when instrumental is true" };
-    }
+    // The handler's own preflight (src/tools/music.ts): the schema defaults
+    // instrumental to true, so lyrics alone are refused; Lyria is refused on
+    // Arc; the reserve is per model and rail.
+    const pre = musicPreflight(a as Parameters<typeof musicPreflight>[0], rail);
+    if (!pre.ok) return { kind: "refused", reason: pre.reason };
     return {
       kind: "priced",
-      usd: musicCost(rail),
+      usd: pre.usd,
       billing:
         rail === "account"
           ? "Billed to your BlockRun credit when the gateway ACCEPTS the job: a job that later fails or outlives the poll budget is still charged (the error names it; claimable ~48h)."

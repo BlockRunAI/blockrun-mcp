@@ -11,15 +11,15 @@ which fails the build when the README card disagrees with a live measurement.
 
 Written 2026-09-01, verified against `@modelcontextprotocol/sdk` 1.29.0. Numbers re-measured
 2026-09-26 for the Seedance video parameter expansion and its review pass, and since kept current
-by `test/schema-tokens.test.ts` (last: 2026-12-02, `blockrun_jobs` and the media `wait_seconds` input, then `blockrun_quote` joining every profile).
+by `test/schema-tokens.test.ts` (last: 2026-12-03, the Lyria music models and `duration_seconds` on `blockrun_music`).
 
 ## Our number
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 21 | 15,276 |
+| `full` *(default)* | 21 | 15,427 |
 | `trading` | 9 | 5,871 |
-| `media` | 9 | 7,865 |
+| `media` | 9 | 8,016 |
 | `research` | 6 | 3,073 |
 | `chat` | 4 | 2,421 |
 

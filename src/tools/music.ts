@@ -5,6 +5,8 @@ import { z } from "zod";
 import { assertQuoteNearEstimate, quoteCeilingAtomic, readableQuoteUsd, reserveBudget, recordActualSpend } from "../utils/budget.js";
 import { confirmSpend } from "../utils/confirm-spend.js";
 import { withTxFee } from "../utils/tx-fee.js";
+import { mediaMarkup } from "../utils/media-markup.js";
+import type { Preflight } from "../utils/preflight.js";
 import { formatError, hasLabelledServerStatus } from "../utils/errors.js";
 import { launchTopUp } from "../utils/onramp.js";
 import { fetchWithTimeout, isTimeoutError } from "../utils/http.js";
@@ -23,26 +25,85 @@ import {
   parsePaymentRequired,
   extractPaymentDetails,
 } from "@blockrun/llm";
-// One track's reserve, per rail.
+// One track's reserve, per model and per rail.
 //
-// The wallet gateways charge $0.20 a track on Base, Solana and Arc alike
-// (unpaid 402s 2026-12-02: 200000 micro on all three): $0.199 + Base's $0.001
-// fee, the "fixed final price" blockrun 87192b87 kept through the 2026-11-30
-// markup removal (PF-12: pricePerTrack = 0.199 / (1 + MARGIN_PERCENT/100)).
+// MiniMax: the wallet gateways charge $0.20 a track on Base, Solana and Arc
+// alike (unpaid 402s 2026-12-02: 200000 micro on all three): $0.199 + Base's
+// $0.001 fee, the "fixed final price" blockrun 87192b87 kept through the
+// 2026-11-30 markup removal (PF-12: pricePerTrack = 0.199 / (1 + MARGIN_PERCENT/100)).
 // This reserved $0.1595 — the account rail's $0.1575 plus the fee — so every
 // wallet track was reserved $0.0405 short; verify:prices did not probe audio
 // until this was found, and now does. The account rail still bills $0.157500
 // (reconciled against its ledger, utils/api-key-call.ts) and keeps that reserve.
+//
+// Google Lyria (added 2026-12-03, blockrun specs/2026-12-03-music-lyria-
+// elevenlabs.md AUDIO-040, D1): vendor list price per song, no markup.
+// Unpaid 402s 2026-12-03: Solana quotes 80000 / 40000 micro (no fee); Base
+// adds its $0.001 fee ($0.081 / $0.041). withTxFee reserves the usual $0.002
+// on top of the list price, which covers both. The account rail cannot be
+// probed unpaid (scripts/verify-prices.ts); api.blockrun.ai publishes the list
+// price, and the reserve carries the account rail's legacy media markup
+// (utils/media-markup.ts) on top, the safe direction until one is reconciled.
+// Arc does not serve Lyria (400 "Unknown audio model" before quoting,
+// 2026-12-03), so musicPreflight refuses it there before anything is reserved.
+export const MUSIC_MODELS = ["minimax/music-2.5+", "google/lyria-3.5", "google/lyria-3-clip"] as const;
+export type MusicModel = (typeof MUSIC_MODELS)[number];
+/** The default stays MiniMax (spec D5): switching it would silently change old callers' price and output. */
+export const DEFAULT_MUSIC_MODEL: MusicModel = "minimax/music-2.5+";
+const LYRIA_MODELS: ReadonlySet<string> = new Set(["google/lyria-3.5", "google/lyria-3-clip"]);
+
 export const MUSIC_WALLET_COST = withTxFee(0.199);
 export const MUSIC_ACCOUNT_COST = withTxFee(0.1575);
-/** What one track reserves on `rail` ("account" or a wallet chain). */
-export function musicCost(rail?: string): number {
-  return rail === "account" ? MUSIC_ACCOUNT_COST : MUSIC_WALLET_COST;
+/** Per-track reserve by model: [wallet rails, account rail]. */
+const MUSIC_TRACK_COST: Readonly<Record<MusicModel, { wallet: number; account: number }>> = {
+  "minimax/music-2.5+": { wallet: MUSIC_WALLET_COST, account: MUSIC_ACCOUNT_COST },
+  "google/lyria-3.5": { wallet: withTxFee(0.08), account: withTxFee(0.08 * mediaMarkup("account")) },
+  "google/lyria-3-clip": { wallet: withTxFee(0.04), account: withTxFee(0.04 * mediaMarkup("account")) },
+};
+/**
+ * What one track of `model` reserves on `rail` ("account" or a wallet chain).
+ * An id outside the table (a handler driven without its schema) reserves the
+ * dearest track, never a cheaper one.
+ */
+export function musicCost(rail?: string, model: string = DEFAULT_MUSIC_MODEL): number {
+  const row = Object.hasOwn(MUSIC_TRACK_COST, model)
+    ? MUSIC_TRACK_COST[model as MusicModel]
+    : MUSIC_TRACK_COST[DEFAULT_MUSIC_MODEL];
+  return rail === "account" ? row.account : row.wallet;
 }
-/** The wallet-rail reserve, the larger of the two (Base / Solana / Arc). */
+/** The default model's wallet-rail reserve, the largest in the table (Base / Solana / Arc). */
 export const MUSIC_COST = MUSIC_WALLET_COST;
-// Async slow-path polling. MiniMax music takes 1-3 min: fast tracks complete
-// inline (200), slower ones return 202 + poll_url and we poll like blockrun_video.
+
+/**
+ * Everything blockrun_music decides before its budget gate: the refusals it
+ * answers without spending, and the reserve. blockrun_quote calls this too.
+ */
+export function musicPreflight(
+  args: { model?: string; instrumental?: boolean; lyrics?: string },
+  rail: string = activeRail(),
+): Preflight<{ model: string }> {
+  const model = args.model || DEFAULT_MUSIC_MODEL;
+  if (args.instrumental && args.lyrics?.trim()) {
+    return { ok: false, reason: "Cannot specify lyrics when instrumental is true" };
+  }
+  if (rail === "arc" && LYRIA_MODELS.has(model)) {
+    return {
+      ok: false,
+      reason: `${model} is not served on Arc yet — arc.blockrun.ai refuses it before quoting. Use minimax/music-2.5+ on Arc, or switch to Base or Solana (blockrun_wallet action:"chain"). No payment was taken.`,
+    };
+  }
+  return { ok: true, usd: musicCost(rail, model), model };
+}
+
+/** What the result says when the gateway reports no duration. */
+function fallbackDuration(model: string): string {
+  if (model === "google/lyria-3-clip") return "~30s";
+  if (model === "google/lyria-3.5") return "not reported";
+  return "~3 min";
+}
+// Async slow-path polling. MiniMax music takes 1-3 min, Lyria ~15-60s: fast
+// tracks complete inline (200), slower ones return 202 + poll_url and we poll
+// like blockrun_video.
 const MUSIC_POLL_INTERVAL_MS = 5_000;
 export const MUSIC_POLL_BUDGET_MS = 240_000; // 4 min polling budget, measured from submit
 export const MUSIC_POLL_TIMEOUT_MS = 90_000;
@@ -96,7 +157,7 @@ function musicResult(
   const lines = [
     `🎵 Track ready!`,
     `URL: ${track.url}`,
-    `Duration: ${track.duration_seconds ? `${track.duration_seconds}s` : "~3 min"}`,
+    `Duration: ${track.duration_seconds ? `${track.duration_seconds}s` : fallbackDuration(model)}`,
     `Model: ${model}`,
     cost,
     ...(track.lyrics ? [`Lyrics: ${track.lyrics.slice(0, 200)}${track.lyrics.length > 200 ? "..." : ""}`] : []),
@@ -124,9 +185,8 @@ export function registerMusicTool(server: McpServer, budget: BudgetState, jobs: 
     {
       description: `Generate music tracks via BlockRun x402 (async, client-polled).
 
-Generates a full-length ~3 minute MP3 track. Takes 1-3 minutes to complete. The
-job is submitted and, for slower tracks, polled in the background. This call
-waits up to wait_seconds (default 50); if the track is not ready it answers
+Generates an MP3 track. The job is submitted and, for slower tracks, polled
+in the background. This call waits up to wait_seconds (default 50); if the track is not ready it answers
 status "pending" with a job_id while the job keeps running — collect it with
 blockrun_jobs, never by calling blockrun_music again (that starts and charges a
 new job). On the
@@ -137,7 +197,11 @@ Solana and on the account rail the job is billed when the gateway ACCEPTS it,
 so a job that later fails or outlives the poll budget is still charged — the
 error text says so and names the job, which stays claimable for ~48h.
 
-Model: minimax/music-2.5+ ($0.20/track on the wallet rails, $0.1575 on the account rail; up to ~4 min)
+Models, flat per track:
+- minimax/music-2.5+ (default): $0.20 ($0.1575 account rail). ~3 min song, 1-3 min to make.
+- google/lyria-3.5: $0.081 Base, $0.08 Solana/account. Length follows duration_seconds roughly; ~15-60s to make; returns timestamped lyrics.
+- google/lyria-3-clip: $0.041 Base, $0.04 Solana/account. Always 30s; ~15s to make.
+Lyria is not on Arc. A prompt refused by content policy gets 400 content_policy_violation, not charged.
 
 Returns a permanent BlockRun-hosted URL.`,
       annotations: TOOL_ANNOTATIONS.generative,
@@ -150,20 +214,22 @@ Returns a permanent BlockRun-hosted URL.`,
         // is_instrumental on it (MiniMax error 2013), and our schema defaults
         // instrumental:true, so every default call to it would 400. Old callers
         // pinned to "minimax/music-2.5" are remapped to 2.5+ server-side anyway.
-        model: z.enum(["minimax/music-2.5+"]).optional().default("minimax/music-2.5+").describe("Music model to use"),
+        model: z.enum(MUSIC_MODELS).optional().default(DEFAULT_MUSIC_MODEL).describe("Music model"),
+        duration_seconds: z.number().int().min(5).max(240).optional().describe("Target length in seconds; only Lyria 3.5 follows it (roughly). Price unchanged."),
         agent_id: z.string().optional().describe("Agent identifier for budget tracking and enforcement."),
         wait_seconds: z.number().int().min(0).max(MUSIC_MAX_WAIT_SECONDS).optional().describe("Seconds to wait for the result before answering \"pending\" with a job_id (default 50, under the ~60s timeout many MCP clients apply). The job runs on either way; collect it with blockrun_jobs."),
       },
     },
-    jobHandler(jobs, "blockrun_music", MUSIC_MAX_WAIT_SECONDS, async ({ prompt, instrumental, lyrics, model, agent_id }, job) => {
-      // This call's reserve, for the rail it would settle on now — the same
-      // musicCost(activeRail()) blockrun_quote reports. Every check and
+    jobHandler(jobs, "blockrun_music", MUSIC_MAX_WAIT_SECONDS, async ({ prompt, instrumental, lyrics, model, duration_seconds, agent_id }, job) => {
+      // This call's reserve, for the model and the rail it would settle on
+      // now — the same musicPreflight blockrun_quote reports. Every check and
       // fallback below uses this one figure.
       // Read ONCE: the reserve, the dialog, the pin below (payment, polls,
       // wording) and the booking all use this rail; re-reading it after the
       // dialog let a concurrent chain switch price one rail and pay another.
       const callRail = activeRail();
-      const trackCost = musicCost(callRail);
+      const pre = musicPreflight({ model, instrumental, lyrics }, callRail);
+      const trackCost = pre.ok ? pre.usd : 0;
       // Reserve the estimate up front so concurrent calls can't each pass a
       // stale budget; release in finally once the call settles or fails.
       let gate: ReturnType<typeof reserveBudget> | undefined;
@@ -202,9 +268,9 @@ Returns a permanent BlockRun-hosted URL.`,
         // refusal was a stale client-side belief, and its cost was sending
         // funded Solana users to switch chains for nothing.
 
-        if (instrumental && lyrics?.trim()) {
+        if (!pre.ok) {
           return {
-            content: [{ type: "text", text: formatError("Cannot specify lyrics when instrumental is true") }],
+            content: [{ type: "text", text: formatError(pre.reason) }],
             isError: true,
           };
         }
@@ -242,6 +308,7 @@ Returns a permanent BlockRun-hosted URL.`,
 
         const body: Record<string, unknown> = { model, prompt, instrumental };
         if (lyrics?.trim()) body.lyrics = lyrics.trim();
+        if (duration_seconds !== undefined) body.duration_seconds = duration_seconds;
 
         // ---- Rail 1: account API key. No quote, no signature, no expiry. ----
         if (pinned.rail === "account") {

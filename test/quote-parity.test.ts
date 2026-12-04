@@ -218,6 +218,9 @@ const CASES: Array<{ tool: string; label: string; args: Record<string, unknown> 
   { tool: "blockrun_music", label: "defaults", args: { prompt: "lo-fi" } },
   { tool: "blockrun_music", label: "lyrics with vocals", args: { prompt: "pop", instrumental: false, lyrics: "la la" } },
   { tool: "blockrun_music", label: "lyrics with the instrumental default", args: { prompt: "pop", lyrics: "la la" } },
+  // Lyria: priced per model; refused on Arc (not served there) before the gate.
+  { tool: "blockrun_music", label: "lyria 3.5 with a length", args: { prompt: "pop", model: "google/lyria-3.5", duration_seconds: 120 } },
+  { tool: "blockrun_music", label: "lyria 3 clip", args: { prompt: "jingle", model: "google/lyria-3-clip" } },
   // speech
   { tool: "blockrun_speech", label: "defaults", args: { input: "Hello there, world." } },
   { tool: "blockrun_speech", label: "seed-audio CJK", args: { input: "你好世界，这是一个测试。", model: "bytedance/seed-audio-1.0" } },
