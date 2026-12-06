@@ -68,7 +68,10 @@ export const BASE_RPC_URLS = [
 //   claude-opus-4.7 ($5/$25, 1M), claude-sonnet-5 ($2/$10, 1M — CUT from
 //   $3/$15; both gateways 2026-09-08. On the native path the price row IS the
 //   ledger, so the stale row over-booked every sonnet-5 call 1.5x),
-//   claude-opus-4.5, claude-sonnet-4.6, claude-sonnet-4.5, claude-haiku-4.5
+//   claude-opus-4.5, claude-sonnet-4.6, claude-sonnet-4.5, claude-haiku-4.5,
+//   claude-haiku-5.5 ($0.10/$0.50, 1M, 128k out — added 2026-12-04 on Base,
+//   Solana and Arc; the first Anthropic row with a long-context step: >100K
+//   prompt tokens bills the whole request at $0.50/$2.50)
 // Google (11): gemini-4-argon ($4/$20 since 2026-12-01, when Google's $2/$10
 //   intro rate ended; 1M, 65,536 out — live 2026-10-20 on both chains; NO
 //   long-context tier, unlike 3.1 Pro — priced only, in no routing tier),
@@ -388,6 +391,13 @@ export const FREE_CHAT_MODELS: ReadonlySet<string> = new Set<string>([
   // Gemma rung — so nothing shows they are free where a wallet call lands.
   "nvidia/nemotron-3.5-bolt",
   "nvidia/minimax-m3.1-flash",
+  // blockrun 2026-12-04: free on NVIDIA under their makers' ids, $0 on Base,
+  // Solana and the account sheet. verify:prices flagged both the way it flagged
+  // bolt: an explicit call reserved the default and an exhausted budget refused
+  // a free call. Step 5 answered as itself on both chains (2026-12-05 probe);
+  // Inkling did not (rescued 7 of 9), so neither is routed here.
+  "stepfun/step-5-preview",
+  "thinkingmachines/inkling-2-small",
   // Retired/hidden NVIDIA ids the ACCOUNT rail still prices at $0
   // (blockrun.ai/api/pricing, billingMode "free", 2026-10-20) and the wallet
   // gateways redirect onto a $0 model (MODEL_REDIRECTS / fallbackModel). All
@@ -526,6 +536,9 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   "anthropic/claude-sonnet-4.6": { input: 3, output: 15 },
   "anthropic/claude-sonnet-4.5": { input: 3, output: 15 },
   "anthropic/claude-haiku-4.5": { input: 1, output: 5 },
+  // Missing until 2026-12-06: an explicit call reserved the $5/$30 default and,
+  // on the native path, BOOKED it — ~$0.01 for a call that settled ~$0.002.
+  "anthropic/claude-haiku-5.5": { input: 0.1, output: 0.5 },
   // CUT from $5/$30 on 2026-08-21 (both gateways and the account sheet).
   "openai/gpt-5.6-sol": { input: 4, output: 20 },
   "openai/gpt-5.5": { input: 5, output: 30 },
@@ -806,6 +819,9 @@ export const LONG_CONTEXT_PRICE_PER_MTOKEN: Record<string, readonly LongContextS
   "openai/gpt-5.5-pro": OPENAI_272K(60, 270),
   "openai/gpt-5.4": OPENAI_272K(5, 22.5),
   "openai/gpt-5.4-pro": OPENAI_272K(60, 270),
+  // Anthropic Claude Haiku 5.5: 5x both above 100K, exclusive (catalogue
+  // long_context, 2026-12-06). The only Anthropic model with a step so far.
+  "anthropic/claude-haiku-5.5": [{ threshold: 100_000, inclusive: false, input: 0.5, output: 2.5 }],
   // Google Gemini Pro: 2x input / 1.5x output above 200K.
   "google/gemini-3.1-pro": GOOGLE_200K(4, 18),
   "google/gemini-2.5-pro": GOOGLE_200K(2.5, 15),

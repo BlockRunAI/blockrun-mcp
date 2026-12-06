@@ -70,7 +70,9 @@ test("the steps match the live multipliers for every tiered row that has a base 
     if (!Object.hasOwn(CHAT_PRICE_PER_MTOKEN, id) || id.startsWith("qwen/")) continue;
     const base = CHAT_PRICE_PER_MTOKEN[id];
     const [step] = steps;
-    const [inMul, outMul] = id.startsWith("xai/") ? [2, 2] : [2, 1.5];
+    // xAI 2x both; Anthropic (Haiku 5.5, catalogue 2026-12-06) 5x both; the
+    // rest 2x in / 1.5x out.
+    const [inMul, outMul] = id.startsWith("xai/") ? [2, 2] : id.startsWith("anthropic/") ? [5, 5] : [2, 1.5];
     assert.ok(Math.abs(step.input - base.input * inMul) < 1e-9, `${id} input step ${step.input}`);
     assert.ok(Math.abs(step.output - base.output * outMul) < 1e-9, `${id} output step ${step.output}`);
     assert.equal(step.inclusive, id.startsWith("xai/"), `${id} inclusive flag`);

@@ -21,6 +21,7 @@ import { OBSERVED_GATEWAY_TX_FEE_USD } from "../utils/tx-fee.js";
 import {
   CHAT_PLATFORM_FEE_FACTOR,
   CHAT_PRICE_PER_MTOKEN,
+  chatRateAt,
   GATEWAY_CHARS_PER_TOKEN_OBSERVED,
   GATEWAY_IMAGE_QUOTE_TOKENS,
   GATEWAY_INPUT_TOKEN_BUFFER,
@@ -133,10 +134,13 @@ export function anthropicCallCost(
   // major would have booked the wrong number with no signal, because the
   // "null -> estimate" fallback cannot engage once a rate WAS found. On this
   // path the table is the ledger, so a borrowed rate is a wrong budget.spent.
-  const rate = Object.hasOwn(CHAT_PRICE_PER_MTOKEN, id) ? CHAT_PRICE_PER_MTOKEN[id] : undefined;
-  if (!rate) return null;
+  const listRate = Object.hasOwn(CHAT_PRICE_PER_MTOKEN, id) ? CHAT_PRICE_PER_MTOKEN[id] : undefined;
+  if (!listRate) return null;
 
   const inputTokens = Math.ceil(promptChars / GATEWAY_CHARS_PER_TOKEN_OBSERVED) + MESSAGE_TOKEN_OVERHEAD;
+  // Long-context step (Haiku 5.5 above 100K): the gateway quotes the whole
+  // request at the step's rates, so the ledger has to as well.
+  const rate = chatRateAt(id, listRate, inputTokens);
   const base =
     (inputTokens / 1_000_000) * rate.input +
     ((maxTokens * OUTPUT_QUOTE_FACTOR) / 1_000_000) * rate.output;
@@ -173,10 +177,11 @@ export function anthropicAccountLedgerUsd(
   usage: { input_tokens: number; output_tokens: number } | null,
 ): number | null {
   const id = catalogueKeyForEcho(model);
-  const rate = Object.hasOwn(CHAT_PRICE_PER_MTOKEN, id) ? CHAT_PRICE_PER_MTOKEN[id] : undefined;
-  if (!rate) return null;
+  const listRate = Object.hasOwn(CHAT_PRICE_PER_MTOKEN, id) ? CHAT_PRICE_PER_MTOKEN[id] : undefined;
+  if (!listRate) return null;
   const inputTokens = usage?.input_tokens ?? Math.ceil(promptChars / GATEWAY_CHARS_PER_TOKEN_OBSERVED) + MESSAGE_TOKEN_OVERHEAD;
   const outputTokens = usage?.output_tokens ?? maxTokens;
+  const rate = chatRateAt(id, listRate, inputTokens);
   const usd = (inputTokens / 1_000_000) * rate.input + (outputTokens / 1_000_000) * rate.output;
   return Math.ceil(usd * 1e6 - 1e-6) / 1e6; // whole micro-dollars, float noise excluded
 }

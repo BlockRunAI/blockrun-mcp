@@ -22,7 +22,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Anthropic from "@anthropic-ai/sdk";
-import { handleAnthropicNative, anthropicCallCost } from "../src/tools/chat-anthropic.js";
+import { handleAnthropicNative, anthropicCallCost, anthropicAccountLedgerUsd } from "../src/tools/chat-anthropic.js";
 import type { BudgetState } from "../src/types.js";
 
 // Wallet rail throughout: no BLOCKRUN_API_KEY. The account-rail twin of these
@@ -338,4 +338,22 @@ test("4.6.1, through the wrapper: a refused fee (PaymentError), a spend-limit re
   assert.ok(budget.spent > 0, "the payment reached the gateway: booked as a precaution");
   assert.match(res.content[0].text, /MAY have/);
   assert.match(res.content[0].text, /Retrying will incur a second charge/);
+});
+
+test("Haiku 5.5 books its own rate, not the $5/$30 default (live quotes 2026-12-06)", () => {
+  // Before its row existed the native path booked the default for every call:
+  // ~$0.01 for a call the gateway quoted at $0.002. The echo is dashed.
+  assert.equal(anthropicCallCost("claude-haiku-5-5", 2, 1024), 0.002);
+  assert.equal(anthropicCallCost("anthropic/claude-haiku-5.5", 2, 1024), 0.002);
+  // 600k chars is past the 100K-token step: the whole request at $0.50/$2.50.
+  // Live Base quote $0.147568; the ledger must not book below it.
+  const long = anthropicCallCost("anthropic/claude-haiku-5.5", 600_000, 1024)!;
+  assert.ok(long >= 0.147568 && long < 0.147568 * 1.01, `booked ${long}`);
+});
+
+test("Haiku 5.5 account ledger applies the 100K step from the reported prompt tokens", () => {
+  const at = (input_tokens: number) =>
+    anthropicAccountLedgerUsd("claude-haiku-5-5", 0, 0, { input_tokens, output_tokens: 100 });
+  assert.equal(at(100_000), 0.01005); // exactly 100K: below the exclusive step
+  assert.equal(at(100_001), 0.050251); // one past it: $0.50/$2.50 on everything (5x)
 });

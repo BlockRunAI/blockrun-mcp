@@ -86,6 +86,10 @@ test("the fee applies BEFORE the $0.001 floor, as the gateway's PF-3 orders it",
 test("free calls stay at $0 — the fee never turns a free model into a paid reserve", () => {
   assert.equal(estimateChatCost(1024, "free", undefined, undefined, 100_000), 0);
   for (const id of FREE_CHAT_MODELS) assert.equal(estimateChatCost(1024, undefined, id, undefined, 100_000), 0, id);
+  // blockrun 2026-12-04: free under their makers' ids, not nvidia/.
+  for (const id of ["stepfun/step-5-preview", "thinkingmachines/inkling-2-small"]) {
+    assert.ok(FREE_CHAT_MODELS.has(id), id);
+  }
 });
 
 test("the account rail's ledgers stay at list: api.blockrun.ai publishes platform_fee_percent 0", () => {
