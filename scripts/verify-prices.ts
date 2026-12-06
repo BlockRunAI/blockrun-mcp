@@ -736,6 +736,9 @@ const LEDGER_PROBES: Array<[string, number, number]> = [
   ["claude-opus-5", 100_000, 1024],
   ["claude-sonnet-5", 100_000, 1024],
   ["claude-haiku-4.5", 2, 1024],
+  ["claude-haiku-5.5", 2, 1024],
+  // Past Haiku 5.5's 100K step: the whole request bills at $0.50/$2.50.
+  ["claude-haiku-5.5", 600_000, 1024],
 ];
 for (const [model, chars, maxTokens] of LEDGER_PROBES) {
   const content = chars <= 2 ? "hi" : "word ".repeat(Math.ceil(chars / 5)).slice(0, chars);

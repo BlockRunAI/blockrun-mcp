@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 0.60.1
+
+### Fixed — Claude Haiku 5.5 is priced; Step 5 Preview and Inkling 2 Small are free
+
+- `anthropic/claude-haiku-5.5` ($0.10/$0.50, listed 2026-12-04 on Base,
+  Solana and Arc) had no price row, so an explicit call reserved the $5/$30
+  default and, on the native `/v1/messages` path where the row is the ledger,
+  booked it: about $0.01 for a call the gateway quoted at $0.002. It now
+  books the live quote exactly (`verify:prices`: $0.002 vs $0.002).
+- Haiku 5.5 is the first Anthropic model with a long-context step: above
+  100K prompt tokens the whole request bills at $0.50/$2.50. The step is in
+  `LONG_CONTEXT_PRICE_PER_MTOKEN`, and both Anthropic ledgers
+  (`anthropicCallCost`, `anthropicAccountLedgerUsd`) now apply it; they used
+  the flat rate, which would have under-booked a long call 5x. A 600k-char
+  probe books $0.147802 against a $0.147568 live quote.
+- `stepfun/step-5-preview` and `thinkingmachines/inkling-2-small` (free on
+  NVIDIA under their makers' ids, 2026-12-04) join `FREE_CHAT_MODELS`, the
+  same `verify:prices` finding as Bolt: an explicit call reserved the default
+  and an exhausted budget refused a free call. Neither is routed.
+
 ## 0.60.0
 
 ### Added — ElevenLabs Music v2.5 on `blockrun_music`
