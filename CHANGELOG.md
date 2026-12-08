@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed — `blockrun_search` reserves the flat price on Arc too
+
+- arc.blockrun.ai now charges Grok Live Search the flat $0.08 + $0.001 fee
+  per call, whatever `max_results` is, like Base (blockrun-arc, owner
+  2026-12-08). The Arc-only per-source reserve ($0.025 x 1.05 per source,
+  $0.2645 at the default 10) is gone, along with its `blockrun_quote` note
+  and its `verify:prices` Arc expectation. Ship after the Arc deploy: against
+  the old Arc price the flat reserve also caps what the SDK signs, so an Arc
+  search would be refused unsigned.
+
 ## 0.60.1
 
 ### Fixed — Claude Haiku 5.5 is priced; Step 5 Preview and Inkling 2 Small are free

@@ -308,7 +308,9 @@ for (const rail of RAILS) {
   });
 }
 
-test("the rail-dependent estimate follows the rail: Arc search bills per source", async () => {
+// Arc billed search per source until blockrun-arc took the flat price
+// (2026-12-08); quote and handler now reserve the same flat amount on every rail.
+test("search reserves the same flat price on every rail, Arc included, and quote agrees with the handler", async () => {
   const at = async (rail: Rail) => {
     useRail(rail);
     try {
@@ -322,7 +324,7 @@ test("the rail-dependent estimate follows the rail: Arc search bills per source"
   const arc = await at("arc");
   const account = await at("account");
   assert.equal(base, account, "Base and the account rail reserve the flat price");
-  assert.ok(arc! > base! * 5, `Arc's per-source reserve (${arc}) is the 20-source charge, not the flat ${base}`);
+  assert.equal(arc, base, `Arc reserves the flat price too, not a per-source charge (${arc} vs ${base})`);
 });
 
 test("ElevenLabs music: quote and handler agree on the per-second reserve at every length, on every rail that serves it", async () => {

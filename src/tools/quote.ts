@@ -232,9 +232,7 @@ const QUOTERS: Record<Exclude<ToolName, "quote">, Quoter> = {
 
   search: (a, rail) => fromPreflight(
     searchPreflight(a, rail),
-    rail === "arc"
-      ? "Arc still bills Grok Live Search per requested source ($0.025 x 1.05 each, max_results 1-50, default 10); Base and Solana bill a flat $0.08."
-      : rail === "account" ? ACCOUNT_BILLING : SDK_SETTLES,
+    rail === "account" ? ACCOUNT_BILLING : SDK_SETTLES,
   ),
   exa: (a, rail) => fromPreflight(exaPreflight(a as Parameters<typeof exaPreflight>[0]), rail === "account" ? ACCOUNT_BILLING : SDK_SETTLES),
   markets: (a, rail) => fromPreflight(
