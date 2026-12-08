@@ -108,7 +108,7 @@ type Probe = {
   path: string;
   body?: unknown; // present => POST
   expected: number; // what our estimator reserves
-  // What it reserves on Arc, when that differs (search still bills per source there).
+  // What it reserves on Arc, when that differs (media carries Arc's 5% margin).
   arcExpected?: number;
   // Some estimators reserve a deliberate worst-case (blockrun_chat cannot know
   // which model a tier will settle on until after the call). For those, over-
@@ -182,8 +182,8 @@ const PROBES: Probe[] = [
   { label: "modal exec", path: "modal/sandbox/exec", body: { sandbox_id: "x", command: ["echo"] }, expected: estimateModalCost("sandbox/exec", {}) },
 
   // Count-priced: search bills per RESULT, and the fee applies once.
-  { label: "search max_results=10", path: "search", body: { query: "t", sources: ["web"], max_results: 10 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 10 }), arcExpected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 10 }, "arc") },
-  { label: "search max_results=20", path: "search", body: { query: "t", sources: ["web"], max_results: 20 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 20 }), arcExpected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 20 }, "arc") },
+  { label: "search max_results=10", path: "search", body: { query: "t", sources: ["web"], max_results: 10 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 10 }) },
+  { label: "search max_results=20", path: "search", body: { query: "t", sources: ["web"], max_results: 20 }, expected: estimateSearchCost({ query: "t", sources: ["web"], max_results: 20 }) },
 
   { label: "phone/lookup", path: "phone/lookup?phone_number=%2B15555550100", expected: estimatePhoneCost("phone/lookup", true) },
   { label: "phone/lookup/fraud", path: "phone/lookup/fraud?phone_number=%2B15555550100", expected: estimatePhoneCost("phone/lookup/fraud", true) },

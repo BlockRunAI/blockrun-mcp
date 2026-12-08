@@ -30,33 +30,21 @@ import type { BudgetState } from "../types.js";
 // Base 81000 (= $0.081) and Solana 80000 at max_results 1, 10 and 50 alike.
 // The old $0.025 x max_results reserve over-reserved the default call 3x and
 // a 50-source call 16x, blocking searches a budget could afford.
+//
+// Arc too, since blockrun-arc took the same constant (owner, 2026-12-08). Until
+// then arc.blockrun.ai quoted $0.025 x 1.05 per requested source + its $0.001
+// fee (263500 micro-USDC at the default 10), and this file reserved that on Arc
+// so the SDK's signing ceiling would cover it. That branch is gone: Arc quotes
+// 81000 at every max_results, like Base.
 const SEARCH_BASE_USD = 0.08;
 
-// ARC NEVER TOOK THE FLAT PRICE. arc.blockrun.ai still quotes the old per-source
-// rate: $0.025 x 1.05 per requested source, rounded up to 4dp, + its $0.001 fee
-// (unpaid 402s, 2026-12-02: max_results 10 -> 263500, 20 -> 526000 micro-USDC,
-// "Grok Live Search: … (10 sources)"). The flat reserve was 3x short there, and
-// since the reserve also bounds what the SDK may sign (utils/budget.ts,
-// maxCostPerCallFor), every Arc search was refused unsigned. So on Arc the
-// reserve is the per-source charge again, with the reserve's $0.002 fee.
-// verify:prices probes Arc for exactly this; drop the branch when Arc goes flat.
-const ARC_SEARCH_MICRO_PER_SOURCE = 26_250; // $0.025 x 1.05, exact in micro-dollars
-const ARC_SEARCH_MICRO_QUANTUM = 100; // the gateway rounds the base UP to 4dp
-const SEARCH_DEFAULT_MAX_RESULTS = 10; // the gateway's default
-const SEARCH_MAX_RESULTS_CAP = 50;
-
 /**
- * The reserve for one search on `rail` (default: the flat Base/Solana/account
- * price). On Arc it follows `body.max_results` (1-50, default 10).
+ * The reserve for one search: the same flat price on every rail (Base, Solana,
+ * Arc and the account rail), whatever `body.max_results` is. `body` and `rail`
+ * are accepted so callers keep one shape, and ignored.
  */
-export function estimateSearchCost(body?: unknown, rail?: string): number {
-  if (rail !== "arc") return withTxFee(SEARCH_BASE_USD);
-  const asked = (body as { max_results?: unknown } | null | undefined)?.max_results;
-  const n = typeof asked === "number" && Number.isFinite(asked)
-    ? Math.min(SEARCH_MAX_RESULTS_CAP, Math.max(1, Math.ceil(asked)))
-    : SEARCH_DEFAULT_MAX_RESULTS;
-  const baseMicro = Math.ceil((ARC_SEARCH_MICRO_PER_SOURCE * n) / ARC_SEARCH_MICRO_QUANTUM) * ARC_SEARCH_MICRO_QUANTUM;
-  return withTxFee(baseMicro / 1e6);
+export function estimateSearchCost(_body?: unknown, _rail?: string): number {
+  return withTxFee(SEARCH_BASE_USD);
 }
 
 // The gateway's `sources` enum. X/Twitter was dropped upstream on 2026-07-05
@@ -104,7 +92,7 @@ export function searchPreflight(
   // request body" — name the field and the live values instead.
   const badSource = unsupportedSearchSource(body);
   if (badSource) return { ok: false, reason: badSource };
-  // The rail decides the price: Arc still bills per source (above).
+  // One flat price on every rail (above).
   return { ok: true, usd: estimateSearchCost(body, rail), cleanPath, body };
 }
 
@@ -132,8 +120,8 @@ Full request shape + worked examples in the \`search\` skill (\`skills/search/SK
       // line before rawPost, so nothing thrown earlier can book a charge.
       let sentUsd = 0;
       try {
-        // Read once: Arc prices search per source, so the client must pay on
-        // the rail the reserve was priced for, not the one live after the dialog.
+        // Read once: the client must pay on the rail the reserve was priced
+        // for, not the one live after the dialog.
         const callRail = activeRail();
         const pre = searchPreflight({ path, body }, callRail);
         if (!pre.ok) {
