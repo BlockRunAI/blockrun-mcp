@@ -58,7 +58,13 @@ export const BASE_RPC_URLS = [
 //   gpt-5.3-codex ($1.75/$14) (gpt-5.3 is hidden + available:false), gpt-5.2-pro ($21/$168), gpt-5.4-mini,
 //   gpt-5.4-nano, gpt-4.1{,-mini,-nano}, gpt-4o{,-mini}. o1 ($15/$60), o3-mini
 //   and o4-mini are RETIRED (2026-11-24, redirected to gpt-5.4-mini); o3 ($2/$8)
-//   and gpt-5-mini followed on 2026-12-11 (see the notes above MODEL_TIERS)
+//   and gpt-5-mini followed on 2026-12-11 (see the notes above MODEL_TIERS).
+//   Listed after this count: gpt-6.3-astra ($8/$40, 1.05M, 128K out, vision +
+//   reasoning — the GPT-6.3 flagship, live on Base and Solana 2026-12-11, at
+//   gpt-6.2-astra's price and request contract; the gateway falls back to
+//   gpt-6.2-astra. Above the default, so it carries a price row; its quote
+//   prices input at the $10 cache-write rate, and the whole request bills
+//   $16/$60 above 272K input)
 // Anthropic (12): claude-fable-5.1 ($10/$50, 1M — listed by 2026-09-08 ABOVE
 //   the default, so it carries a price row), claude-opus-5.5 ($4/$20, 1M, 128k
 //   out — newest Opus, cheaper than Opus 5, thinking always on),
@@ -178,10 +184,24 @@ export const BASE_RPC_URLS = [
 //     provider serves MiMo any more; blockrun CAT-025b). In no tier.
 //   Their price rows stay for pins: each is at or above both the successor's
 //   rate and the rate the catalogues listed for the old id.
+//
+// 2026-12-12 PROMOTION: openai/gpt-6.3-astra, OpenAI's new flagship (listed
+//   2026-12-11), takes the OpenAI slot in powerful; gpt-5.6-sol, which held
+//   it, moves one rung down and stays. powerful is the "frontier, 1M context"
+//   mode, and 6.3 Astra meets every rule this list routes by: it is served on
+//   both chains (Base and Solana list it at the same $8/$40, and an unpaid
+//   402 on each names "GPT-6.3 Astra"), it has its own price row, and the
+//   tier's bound does not move (gpt-5.4-pro is still the dearest member, at
+//   base and past 272K). Its request contract (6.2 Astra's) refuses
+//   reasoning_effort none/minimal/max, function tools on chat/completions and
+//   service_tier flex; blockrun_chat sends none of them. Not powerful[0]:
+//   claude-opus-5 leads on a live probe, and nothing here has probed 6.3
+//   Astra's answer. reasoning and coding keep their members: their OpenAI
+//   rungs (gpt-5.6-sol, gpt-5.3-codex) are not the flagship slot this moves.
 export const MODEL_TIERS = {
   fast: ["google/gemini-3.6-flash", "google/gemini-3.5-flash-lite", "openai/gpt-5.6-luna", "deepseek/deepseek-chat", "deepseek/deepseek-v4.1-flash", "google/gemini-3-flash-preview"],
   balanced: ["openai/gpt-5.6-terra", "anthropic/claude-sonnet-5", "moonshot/kimi-k3.1-pro", "google/gemini-3.1-pro", "xai/grok-4.5", "openai/gpt-5.5"],
-  powerful: ["anthropic/claude-opus-5", "anthropic/claude-opus-4.8", "openai/gpt-5.6-sol", "anthropic/claude-fable-5", "openai/gpt-5.4-pro", "openai/gpt-5.2-pro"],
+  powerful: ["anthropic/claude-opus-5", "anthropic/claude-opus-4.8", "openai/gpt-6.3-astra", "openai/gpt-5.6-sol", "anthropic/claude-fable-5", "openai/gpt-5.4-pro", "openai/gpt-5.2-pro"],
   cheap: ["deepseek/deepseek-v4-pro", "qwen/qwen3.7-flash", "minimax/minimax-m3", "google/gemini-3.5-flash-lite", "deepseek/deepseek-chat", "deepseek/deepseek-v4.1-flash", "openai/gpt-5.4-nano"],
   reasoning: ["anthropic/claude-opus-5", "anthropic/claude-opus-4.8", "openai/gpt-5.6-sol", "moonshot/kimi-k3.1-pro", "xai/grok-4.3", "deepseek/deepseek-v4-pro", "deepseek/deepseek-reasoner"],
   // 2026-08-12 sweep (both chains, realistic prompt). Order matters: free[0]
@@ -517,6 +537,11 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   // CACHE_WRITE_QUOTED_PRICE_PER_MTOKEN.
   "openai/gpt-6.2-astra": { input: 8, output: 40 },
   "anthropic/claude-fable-5.2": { input: 8, output: 40 },
+  // GPT-6.3 Astra, listed 2026-12-11 on Base and Solana at 6.2 Astra's $8/$40
+  // (GET /v1/models on both, and the account sheet). Same cache-write premium
+  // and 272K step as 6.2 Astra; a live unpaid 100k-char quote on Base is the
+  // identical $0.522120.
+  "openai/gpt-6.3-astra": { input: 8, output: 40 },
   // Hidden from every /v1/models listing but still SERVED, and the rails do
   // not agree on what it costs: the account rail bills it from the public
   // sheet at $15/$75 (blockrun.ai/api/pricing, hidden:true, available:true —
@@ -739,6 +764,11 @@ export const CHAT_PLATFORM_FEE_FACTOR = 1 + CHAT_PLATFORM_FEE_PERCENT / 100;
  * Keyed on the catalogue id; estimateChatCost canonicalises bare spellings
  * first. Read through reasoningAllowanceTokens (hasOwn-guarded: the model id
  * is caller-controlled).
+ *
+ * The GPT-6.x Astra models reason too, but the gateway quotes no allowance for
+ * them (its table is grok-4.7 only, 2026-12-11): their reasoning counts
+ * against max_completion_tokens. gpt-6.3-astra's live quote is max_tokens at
+ * $40/M, nothing on top.
  */
 export const REASONING_OUTPUT_ALLOWANCE_TOKENS: Readonly<Record<string, number>> = {
   "xai/grok-4.7": 2000,
@@ -752,9 +782,10 @@ export function reasoningAllowanceTokens(model: string): number {
  * The cache-WRITE rate ($/M, base tier) of every model whose quote prices the
  * whole estimated prompt as a cache write. Mirrors the gateway's
  * CACHE_WRITE_QUOTED_MODELS (blockrun src/lib/chat-quote.ts, G62-015, owner
- * decision 2026-11-17): GPT-6.2 writes a prompt cache by default, OpenAI bills
- * the write at 1.25x input, so the gateway quotes every estimated input token
- * at the write rate — input + (write − input), times the platform fee.
+ * decision 2026-11-17): GPT-6.2 (and GPT-6.3 Astra, 2026-12-11) writes a
+ * prompt cache by default, OpenAI bills the write at 1.25x input, so the
+ * gateway quotes every estimated input token at the write rate — input +
+ * (write − input), times the platform fee.
  *
  * Live, 100k-char prompt, max_tokens 1024, 2026-11-23: gpt-6.2-astra settles
  * $0.548176, not the $0.447342 its $8 input rate implies — a $10/M input bill.
@@ -773,6 +804,9 @@ export function reasoningAllowanceTokens(model: string): number {
 export const CACHE_WRITE_QUOTED_PRICE_PER_MTOKEN: Readonly<Record<string, number>> = {
   "openai/gpt-6.2-astra": 10,
   "openai/gpt-6.2-sol": 2.5,
+  // In the gateway's set since its 2026-12-11 listing: a cold 4,631-token
+  // prompt wrote 4,628 (blockrun chat-quote.ts). $10, $20 past 272K.
+  "openai/gpt-6.3-astra": 10,
 };
 
 /**
@@ -793,8 +827,9 @@ export interface LongContextStep {
  * Long-context steps, copied from `pricing.long_context` in GET /v1/models
  * (blockrun.ai and sol.blockrun.ai agree; the Qwen steps are on Base only and
  * are kept because a reserve has to cover the dearer rail). Read 2026-10-02;
- * re-read 2026-10-20 (gpt-6.1-sol added — the only new step) and 2026-11-23
- * (the GPT-6.2 pair).
+ * re-read 2026-10-20 (gpt-6.1-sol added — the only new step), 2026-11-23
+ * (the GPT-6.2 pair) and 2026-12-12 (gpt-6.3-astra, the same $16/$60 step as
+ * 6.2 Astra on both gateways).
  *
  * Without this the gate reserved base rates for every prompt, and the gateway
  * quotes the step: a 300K-token prompt to gpt-6-astra reserved $10/M input
@@ -818,6 +853,7 @@ const XAI_200K = (input: number, output: number): readonly LongContextStep[] =>
 
 export const LONG_CONTEXT_PRICE_PER_MTOKEN: Record<string, readonly LongContextStep[]> = {
   // OpenAI GPT-6 and GPT-5.4+: 2x input / 1.5x output above 272K.
+  "openai/gpt-6.3-astra": OPENAI_272K(16, 60),
   "openai/gpt-6.2-astra": OPENAI_272K(16, 60),
   "openai/gpt-6.2-sol": OPENAI_272K(4, 15),
   "openai/gpt-6-astra": OPENAI_272K(20, 75),

@@ -86,6 +86,8 @@ const LIVE_CHARGE_100K: Array<[string | undefined, string | undefined, number]> 
   [undefined, "openai/gpt-6.2-astra", 0.522120],  // input quoted at the $10 write rate
   [undefined, "openai/gpt-6.2-sol", 0.131280],    // input quoted at the $2.50 write rate
   [undefined, "anthropic/claude-fable-5.2", 0.426088],
+  // Added 2026-12-12 (listed 2026-12-11): the same quote as 6.2 Astra.
+  [undefined, "openai/gpt-6.3-astra", 0.522120],  // input quoted at the $10 write rate
   // Tier routing: the charge is that of the member the loop settles on, so each
   // tier is pinned against its most expensive member's live quote.
   ["powerful", undefined, 1.625800],   // gpt-5.4-pro

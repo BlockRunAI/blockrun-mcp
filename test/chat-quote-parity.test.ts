@@ -22,6 +22,7 @@ import {
   CHAT_PRICE_PER_MTOKEN,
   FREE_CHAT_MODELS,
   GATEWAY_CHARS_PER_TOKEN,
+  LONG_CONTEXT_PRICE_PER_MTOKEN,
   MODEL_TIERS,
   REASONING_OUTPUT_ALLOWANCE_TOKENS,
   chatQuoteRateAt,
@@ -122,6 +123,35 @@ test("the GPT-6.2 pair reserves input at the cache-write rate the gateway quotes
   // And the reserve uses it: 50k tokens at $10, 1024 at $40, with the fee.
   assert.equal(estimateChatCost(1024, undefined, "openai/gpt-6.2-astra", undefined, 100_000), reserve({ input: 10, output: 40 }, 50_000, 1024));
   assert.equal(estimateChatCost(1024, undefined, "gpt-6.2-astra", undefined, 100_000), estimateChatCost(1024, undefined, "openai/gpt-6.2-astra", undefined, 100_000));
+});
+
+test("GPT-6.3 Astra reserves exactly as GPT-6.2 Astra: $8/$40 list, $10 write, $16/$60 (write $20) past 272K", () => {
+  const astra63 = CHAT_PRICE_PER_MTOKEN["openai/gpt-6.3-astra"];
+  assert.deepEqual(astra63, { input: 8, output: 40 });
+  assert.equal(CACHE_WRITE_QUOTED_PRICE_PER_MTOKEN["openai/gpt-6.3-astra"], 10);
+  assert.deepEqual(LONG_CONTEXT_PRICE_PER_MTOKEN["openai/gpt-6.3-astra"], LONG_CONTEXT_PRICE_PER_MTOKEN["openai/gpt-6.2-astra"]);
+  assert.deepEqual(chatQuoteRateAt("openai/gpt-6.3-astra", astra63, 1_000), { input: 10, output: 40 });
+  assert.deepEqual(chatQuoteRateAt("openai/gpt-6.3-astra", astra63, 272_000), { input: 10, output: 40 });
+  assert.deepEqual(chatQuoteRateAt("openai/gpt-6.3-astra", astra63, 272_001), { input: 20, output: 60 });
+  // No reasoning allowance: the gateway quotes max_tokens only (grok-4.7 is
+  // the one model it adds reasoning tokens for).
+  assert.equal(reasoningAllowanceTokens("openai/gpt-6.3-astra"), 0);
+  const reserved = estimateChatCost(1024, undefined, "openai/gpt-6.3-astra", undefined, 100_000);
+  assert.equal(reserved, reserve({ input: 10, output: 40 }, 50_000, 1024));
+  assert.equal(reserved, estimateChatCost(1024, undefined, "openai/gpt-6.2-astra", undefined, 100_000));
+  assert.equal(estimateChatCost(1024, undefined, "gpt-6.3-astra", undefined, 100_000), reserved, "bare spelling");
+  // Live unpaid 402 on Base, 2026-12-12: $0.522120 for this call (Solana $0.521120).
+  assert.ok(reserved >= 0.522120, `reserved ${reserved}`);
+});
+
+test("GPT-6.3 Astra holds powerful's OpenAI flagship slot without moving the tier's bound", () => {
+  const powerful: readonly string[] = MODEL_TIERS.powerful;
+  const at = powerful.indexOf("openai/gpt-6.3-astra");
+  assert.ok(at > 0, "in powerful, behind the live-probed claude-opus-5");
+  assert.equal(powerful[at + 1], "openai/gpt-5.6-sol", "the previous OpenAI rung stays, one slot down");
+  // The dearest member is still gpt-5.4-pro, at base and past 272K.
+  assert.deepEqual(tierWorstPriceAt("powerful", 1_000), CHAT_PRICE_PER_MTOKEN["openai/gpt-5.4-pro"]);
+  assert.deepEqual(tierWorstPriceAt("powerful", 300_000), { input: 60, output: 270 });
 });
 
 test("only the write-quoted models are raised; a sibling with a cache_write column is not", () => {

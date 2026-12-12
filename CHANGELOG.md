@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added — GPT-6.3 Astra is priced, and `mode: "powerful"` routes to it
+
+- `openai/gpt-6.3-astra`, OpenAI's new flagship (listed 2026-12-11 on Base and
+  Solana; 1.05M context, 128K output, vision, reasoning), has a price row at
+  $8/$40. Without one, an explicit call reserved the $5/$30 default, under
+  what the gateway quotes.
+- Its reserve matches 6.2 Astra's: input at the $10 cache-write rate the
+  gateway quotes, and $16/$60 for the whole request above 272K input tokens
+  ($20 write). A 100k-character prompt is quoted $0.522120 on Base, the same
+  as 6.2 Astra, and reserves $0.543120 with the transaction-fee headroom.
+  `npm run verify:prices` now probes it explicitly.
+- `mode: "powerful"` tries GPT-6.3 Astra in the OpenAI slot, after Claude Opus 5
+  and Opus 4.8 and before GPT-5.6 Sol, which stays in the tier. The tier's
+  reserve does not change: GPT-5.4 Pro is still its dearest member. The
+  `reasoning` and `coding` tiers are unchanged.
+
 ## 0.60.2
 
 ### Fixed — the 2026-12-11 retirements: gpt-5-mini leaves the fast tier

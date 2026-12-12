@@ -252,11 +252,11 @@ Package managers have shown install size for decades. Almost no MCP server shows
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 21 | 15,525 |
+| `full` *(default)* | 21 | 15,532 |
 | `trading` | 9 | 5,871 |
 | `media` | 9 | 8,114 |
-| `research` | 6 | 3,073 |
-| `chat` | 4 | 2,421 |
+| `research` | 6 | 3,080 |
+| `chat` | 4 | 2,428 |
 
 Running `--profile trading` instead of the default costs **62% less context** for the same trading
 workflow. If you only ever ask about markets, that is the single cheapest change you can make.
