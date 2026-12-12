@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.60.2
+
 ### Fixed — the 2026-12-11 retirements: gpt-5-mini leaves the fast tier
 
 - OpenAI shut down `openai/o3` and `openai/gpt-5-mini` on 2026-12-11, and no
@@ -22,9 +24,10 @@
   per call, whatever `max_results` is, like Base (blockrun-arc, owner
   2026-12-08). The Arc-only per-source reserve ($0.025 x 1.05 per source,
   $0.2645 at the default 10) is gone, along with its `blockrun_quote` note
-  and its `verify:prices` Arc expectation. Ship after the Arc deploy: against
-  the old Arc price the flat reserve also caps what the SDK signs, so an Arc
-  search would be refused unsigned.
+  and its `verify:prices` Arc expectation. Released once the Arc deploy was
+  live: an unpaid Arc 402 quotes $0.081 at `max_results` 1, 10 and 50.
+  Against the old Arc price the flat reserve would also have capped what the
+  SDK signs, so an Arc search would have been refused unsigned.
 
 ## 0.60.1
 
