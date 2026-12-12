@@ -45,12 +45,12 @@ export const BASE_RPC_URLS = [
 //   2026-09-08 ABOVE the $5/$30 default, so it carries a CHAT_PRICE_PER_MTOKEN
 //   row), gpt-6-sol ($2/$10, 1M — the cost-efficient GPT-6 tier), gpt-6-luna
 //   ($0.1/$0.5, 1M — fast, low-cost GPT-6); all three GPT-6 bill input 2x and
-//   output 1.5x past 272K input; gpt-5.1 ($1.25/$10, 400K). gpt-5.6-sol ($4/$20, 1M, deepest
+//   output 1.5x past 272K input; gpt-5.1 ($1.25/$10, 400K). gpt-5.6-sol ($5/$30, 1M, deepest
 //   reasoning; CUT from $5/$30 on 2026-08-21), gpt-5.6-terra
 //   ($2/$12, 1M — the balanced default; CUT from $2.5/$15), gpt-5.6-luna
 //   ($0.2/$1.2, 1M, no reasoning; CUT from $1/$6), plus the 2026-08 "pro
 //   reasoning mode" trio, now billed at the standard rates of their base
-//   models (2026-10-20 catalogue): gpt-5.6-sol-pro ($4/$20), gpt-5.6-terra-pro
+//   models (2026-10-20 catalogue): gpt-5.6-sol-pro ($5/$30), gpt-5.6-terra-pro
 //   ($2/$12 — no longer the half rate it launched at), gpt-5.6-luna-pro ($0.2/$1.2). gpt-5.5 ($5/$30), gpt-5.5-pro
 //   ($30/$180 — ties gpt-5.4-pro for priciest model served), chat-latest
 //   (rolling ChatGPT alias, currently GPT-5.5 Instant, 128K, $5/$30),
@@ -576,8 +576,10 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   // Missing until 2026-12-06: an explicit call reserved the $5/$30 default and,
   // on the native path, BOOKED it — ~$0.01 for a call that settled ~$0.002.
   "anthropic/claude-haiku-5.5": { input: 0.1, output: 0.5 },
-  // CUT from $5/$30 on 2026-08-21 (both gateways and the account sheet).
-  "openai/gpt-5.6-sol": { input: 4, output: 20 },
+  // $5/$30 again: the 2026-08-21 cut to $4/$20 was a promo that ended, and
+  // Base, Solana, Arc and the account sheet all list $5/$30 (read 2026-12-12).
+  // The $4/$20 row under-reserved every call, in powerful and reasoning too.
+  "openai/gpt-5.6-sol": { input: 5, output: 30 },
   "openai/gpt-5.5": { input: 5, output: 30 },
   "openai/gpt-5.6-terra": { input: 2, output: 12 },
   "openai/gpt-6-sol": { input: 2, output: 10 },
@@ -628,7 +630,7 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   // would lock a small budget out of a $0.09/M model. verify:prices fails on a
   // row the live catalogue prices above, so a reprice surfaces as a failure.
   "openai/gpt-6.1-sol": { input: 2, output: 10 },
-  "openai/gpt-5.6-sol-pro": { input: 4, output: 20 },
+  "openai/gpt-5.6-sol-pro": { input: 5, output: 30 }, // $5/$30 live on every rail (2026-12-12)
   "openai/gpt-5.6-terra-pro": { input: 2, output: 12 },
   "openai/gpt-5.6-luna-pro": { input: 0.2, output: 1.2 },
   "openai/chat-latest": { input: 5, output: 30 },
@@ -860,10 +862,10 @@ export const LONG_CONTEXT_PRICE_PER_MTOKEN: Record<string, readonly LongContextS
   "openai/gpt-6.1-sol": OPENAI_272K(4, 15),
   "openai/gpt-6-sol": OPENAI_272K(4, 15),
   "openai/gpt-6-luna": OPENAI_272K(0.2, 0.75),
-  "openai/gpt-5.6-sol": OPENAI_272K(8, 30),
+  "openai/gpt-5.6-sol": OPENAI_272K(10, 45),
   "openai/gpt-5.6-terra": OPENAI_272K(4, 18),
   "openai/gpt-5.6-luna": OPENAI_272K(0.4, 1.8),
-  "openai/gpt-5.6-sol-pro": OPENAI_272K(8, 30),
+  "openai/gpt-5.6-sol-pro": OPENAI_272K(10, 45),
   "openai/gpt-5.6-terra-pro": OPENAI_272K(4, 18),
   "openai/gpt-5.6-luna-pro": OPENAI_272K(0.4, 1.8),
   // gpt-5-mini had no step, but since 2026-12-11 the gateways redirect it to

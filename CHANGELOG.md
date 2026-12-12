@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed — gpt-5.6-sol and gpt-5.6-sol-pro reserve their live $5/$30
+
+- Both rows said $4/$20, a promo that ended; Base, Solana, Arc and the
+  account sheet all list $5/$30 ($10/$45 above 272K). A call to either, and
+  every `powerful` / `reasoning` call routed to gpt-5.6-sol, reserved less
+  than it would be quoted. `npm run verify:prices` flagged the drift.
+
 ### Added — GPT-6.3 Astra is priced, and `mode: "powerful"` routes to it
 
 - `openai/gpt-6.3-astra`, OpenAI's new flagship (listed 2026-12-11 on Base and
