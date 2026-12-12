@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.60.3
 
 ### Fixed — gpt-5.6-sol and gpt-5.6-sol-pro reserve their live $5/$30
 
@@ -11,8 +11,8 @@
 
 ### Added — GPT-6.3 Astra is priced, and `mode: "powerful"` routes to it
 
-- `openai/gpt-6.3-astra`, OpenAI's new flagship (listed 2026-12-11 on Base and
-  Solana; 1.05M context, 128K output, vision, reasoning), has a price row at
+- `openai/gpt-6.3-astra`, OpenAI's new flagship (live on Base, Solana, Arc and
+  api.blockrun.ai since 2026-12-12; 1.05M context, 128K output, vision, reasoning), has a price row at
   $8/$40. Without one, an explicit call reserved the $5/$30 default, under
   what the gateway quotes.
 - Its reserve matches 6.2 Astra's: input at the $10 cache-write rate the
