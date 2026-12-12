@@ -56,9 +56,9 @@ export const BASE_RPC_URLS = [
 //   (rolling ChatGPT alias, currently GPT-5.5 Instant, 128K, $5/$30),
 //   gpt-5.4 ($2.5/$15), gpt-5.4-pro ($30/$180), gpt-5.2 /
 //   gpt-5.3-codex ($1.75/$14) (gpt-5.3 is hidden + available:false), gpt-5.2-pro ($21/$168), gpt-5.4-mini,
-//   gpt-5-mini, gpt-5.4-nano, gpt-4.1{,-mini,-nano}, gpt-4o{,-mini},
-//   o3 ($2/$8). o1 ($15/$60), o3-mini and o4-mini are RETIRED (2026-11-24,
-//   redirected to gpt-5.4-mini — see the note above MODEL_TIERS)
+//   gpt-5.4-nano, gpt-4.1{,-mini,-nano}, gpt-4o{,-mini}. o1 ($15/$60), o3-mini
+//   and o4-mini are RETIRED (2026-11-24, redirected to gpt-5.4-mini); o3 ($2/$8)
+//   and gpt-5-mini followed on 2026-12-11 (see the notes above MODEL_TIERS)
 // Anthropic (12): claude-fable-5.1 ($10/$50, 1M — listed by 2026-09-08 ABOVE
 //   the default, so it carries a price row), claude-opus-5.5 ($4/$20, 1M, 128k
 //   out — newest Opus, cheaper than Opus 5, thinking always on),
@@ -114,7 +114,8 @@ export const BASE_RPC_URLS = [
 //   on the wallet rails, where the redirect target's own long-context steps
 //   reach $0.2/$0.8. Unlisted, a pinned hy3 reserves the $5/$30 default,
 //   which covers every rail.
-// Xiaomi (2): mimo-v2.5 ($0.14/$0.28, vision), mimo-v2.5-pro ($0.435/$0.87)
+// Xiaomi (0): mimo-v2.5 and mimo-v2.5-pro are RETIRED (2026-12-11, redirected
+//   to deepseek-v4.1-flash — see the note above MODEL_TIERS)
 // Mistral (1): mistral-large-4 ($1.36/$4.18, vision)
 // Poolside: laguna-s-2.1 ($0.09/$0.18, paid); laguna-xs-2.1 is the $0 one
 // NVIDIA — genuinely $0. Serving healthy on the 2026-08-12 probe (both chains,
@@ -166,8 +167,19 @@ export const BASE_RPC_URLS = [
 //     the tier was already trying it second — that second slot now says so,
 //     and the later duplicate is gone. The order of every other member holds.
 //   google/gemini-2.5-pro -> google/gemini-3.8-flash. In no tier.
+//
+// 2026-12-11 RETIREMENTS (the gateways redirect each and quote the successor):
+//   openai/gpt-5-mini -> openai/gpt-5.6-luna ($0.25/$2 -> $0.2/$1.2). fast
+//     already tried luna one slot earlier, so the gpt-5-mini slot was a
+//     duplicate from 12-11 on and is gone; the order of every other member
+//     holds.
+//   openai/o3 -> openai/gpt-5.4-mini. In no tier.
+//   xiaomi/mimo-v2.5, xiaomi/mimo-v2.5-pro -> deepseek/deepseek-v4.1-flash (no
+//     provider serves MiMo any more; blockrun CAT-025b). In no tier.
+//   Their price rows stay for pins: each is at or above both the successor's
+//   rate and the rate the catalogues listed for the old id.
 export const MODEL_TIERS = {
-  fast: ["google/gemini-3.6-flash", "google/gemini-3.5-flash-lite", "openai/gpt-5.6-luna", "openai/gpt-5-mini", "deepseek/deepseek-chat", "deepseek/deepseek-v4.1-flash", "google/gemini-3-flash-preview"],
+  fast: ["google/gemini-3.6-flash", "google/gemini-3.5-flash-lite", "openai/gpt-5.6-luna", "deepseek/deepseek-chat", "deepseek/deepseek-v4.1-flash", "google/gemini-3-flash-preview"],
   balanced: ["openai/gpt-5.6-terra", "anthropic/claude-sonnet-5", "moonshot/kimi-k3.1-pro", "google/gemini-3.1-pro", "xai/grok-4.5", "openai/gpt-5.5"],
   powerful: ["anthropic/claude-opus-5", "anthropic/claude-opus-4.8", "openai/gpt-5.6-sol", "anthropic/claude-fable-5", "openai/gpt-5.4-pro", "openai/gpt-5.2-pro"],
   cheap: ["deepseek/deepseek-v4-pro", "qwen/qwen3.7-flash", "minimax/minimax-m3", "google/gemini-3.5-flash-lite", "deepseek/deepseek-chat", "deepseek/deepseek-v4.1-flash", "openai/gpt-5.4-nano"],
@@ -546,6 +558,7 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   "openai/gpt-6-sol": { input: 2, output: 10 },
   "openai/gpt-5.1": { input: 1.25, output: 10 },
   "openai/gpt-5.3-codex": { input: 1.75, output: 14 },
+  // RETIRED 2026-12-11: redirected to gpt-5.6-luna ($0.2/$1.2). Kept for pins.
   "openai/gpt-5-mini": { input: 0.25, output: 2 },
   "openai/gpt-5.6-luna": { input: 0.2, output: 1.2 },
   "openai/gpt-6-luna": { input: 0.1, output: 0.5 },
@@ -606,6 +619,7 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   // every rail (the o3-mini rule).
   "openai/gpt-4o": { input: 2.5, output: 10 },
   "openai/gpt-4o-mini": { input: 0.15, output: 0.6 },
+  // RETIRED 2026-12-11: redirected to gpt-5.4-mini ($0.75/$4.5). Kept for pins.
   "openai/o3": { input: 2, output: 8 },
   // NOT openai/o3-mini or openai/o4-mini: RETIRED 2026-11-24 and redirected to
   // gpt-5.4-mini, whose $4.5/M output is ABOVE their $1.1/$4.4 rows, so a kept
@@ -630,6 +644,7 @@ export const CHAT_PRICE_PER_MTOKEN: Record<string, { input: number; output: numb
   "qwen/qwen3.8-flash": { input: 0.15, output: 0.47 },
   "qwen/qwen3.7-plus": { input: 0.32, output: 1.28 },
   "tencent/hy4-preview": { input: 0.834, output: 2.501 },
+  // RETIRED 2026-12-11: both redirected to deepseek-v4.1-flash. Kept for pins.
   "xiaomi/mimo-v2.5": { input: 0.14, output: 0.28 },
   "xiaomi/mimo-v2.5-pro": { input: 0.435, output: 0.87 },
   "poolside/laguna-s-2.1": { input: 0.09, output: 0.18 },
@@ -815,6 +830,10 @@ export const LONG_CONTEXT_PRICE_PER_MTOKEN: Record<string, readonly LongContextS
   "openai/gpt-5.6-sol-pro": OPENAI_272K(8, 30),
   "openai/gpt-5.6-terra-pro": OPENAI_272K(4, 18),
   "openai/gpt-5.6-luna-pro": OPENAI_272K(0.4, 1.8),
+  // gpt-5-mini had no step, but since 2026-12-11 the gateways redirect it to
+  // gpt-5.6-luna and quote luna's ladder ($0.4/$1.8 above 272K). The usual
+  // 2x/1.5x on its own $0.25/$2 row gives $0.5/$3, which covers luna's step.
+  "openai/gpt-5-mini": OPENAI_272K(0.5, 3),
   "openai/gpt-5.5": OPENAI_272K(10, 45),
   "openai/gpt-5.5-pro": OPENAI_272K(60, 270),
   "openai/gpt-5.4": OPENAI_272K(5, 22.5),

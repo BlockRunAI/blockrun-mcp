@@ -36,6 +36,11 @@ const REDIRECTED: Record<string, [string, Rate | null]> = {
   // 2026-12-01: Google retires Gemini 2.5.
   "google/gemini-2.5-flash": ["google/gemini-3.5-flash-lite", { input: 0.3, output: 2.5 }],
   "google/gemini-2.5-pro": ["google/gemini-3.8-flash", { input: 1.25, output: 10 }],
+  // 2026-12-11: OpenAI shuts down o3 and gpt-5-mini; no provider serves MiMo.
+  "openai/o3": ["openai/gpt-5.4-mini", { input: 2, output: 8 }],
+  "openai/gpt-5-mini": ["openai/gpt-5.6-luna", { input: 0.25, output: 2 }],
+  "xiaomi/mimo-v2.5": ["deepseek/deepseek-v4.1-flash", { input: 0.14, output: 0.28 }],
+  "xiaomi/mimo-v2.5-pro": ["deepseek/deepseek-v4.1-flash", { input: 0.435, output: 0.87 }],
 };
 
 const bare = (id: string) => id.slice(id.indexOf("/") + 1);
