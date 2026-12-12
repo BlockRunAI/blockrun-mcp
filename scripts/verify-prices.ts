@@ -398,14 +398,16 @@ const PROBES: Probe[] = [
   // next one; this list only pins the reserve for the ones already known.
   //
   // Plus the ids whose QUOTE carries more than rate x tokens, which the
-  // catalogue cannot show: gpt-6.2-astra/-sol price every input token at the
-  // cache-write rate (CACHE_WRITE_QUOTED_PRICE_PER_MTOKEN) and grok-4.7 is
-  // quoted 2,000 reasoning tokens past max_tokens (Base only). gpt-6-astra
+  // catalogue cannot show: gpt-6.2-astra/-sol and gpt-6.3-astra price every
+  // input token at the cache-write rate (CACHE_WRITE_QUOTED_PRICE_PER_MTOKEN)
+  // and grok-4.7 is quoted 2,000 reasoning tokens past max_tokens (Base
+  // only). gpt-6-astra
   // above doubles as the canary for the gateway widening the cache-write set
   // to the rest of GPT-5.6+, which publish the same 1.25x write column.
   ...([
     "openai/gpt-5.5-pro", "openai/gpt-5.2-pro", "openai/o1", "anthropic/claude-fable-5", "openai/gpt-6-astra", "anthropic/claude-fable-5.1",
     "openai/gpt-6.2-astra", "anthropic/claude-fable-5.2", "openai/gpt-6.2-sol", "xai/grok-4.7",
+    "openai/gpt-6.3-astra",
   ].map((model) => {
     const message = "word ".repeat(20_000);
     return {

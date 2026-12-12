@@ -17,11 +17,11 @@ by `test/schema-tokens.test.ts` (last: 2026-12-03, the Lyria music models and `d
 
 | Profile | Tools | Context |
 |---------|-------|---------|
-| `full` *(default)* | 21 | 15,525 |
+| `full` *(default)* | 21 | 15,532 |
 | `trading` | 9 | 5,871 |
 | `media` | 9 | 8,114 |
-| `research` | 6 | 3,073 |
-| `chat` | 4 | 2,421 |
+| `research` | 6 | 3,080 |
+| `chat` | 4 | 2,428 |
 
 Descriptions are ~55% of it, input schemas ~41%. `--profile trading` costs 62% less than the
 default for the same workflow.
