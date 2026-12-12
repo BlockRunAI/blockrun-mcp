@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed — the 2026-12-11 retirements: gpt-5-mini leaves the fast tier
+
+- OpenAI shut down `openai/o3` and `openai/gpt-5-mini` on 2026-12-11, and no
+  provider serves `xiaomi/mimo-v2.5` or `xiaomi/mimo-v2.5-pro` any more. The
+  gateways redirect them to gpt-5.4-mini, gpt-5.6-luna and (both MiMo ids)
+  deepseek-v4.1-flash. `mode: "fast"` tried gpt-5-mini right after luna, so
+  from 12-11 it was trying luna twice. That slot is gone, and the order of
+  every other member holds.
+- A pinned `gpt-5-mini` now reserves a long-context step above 272K tokens.
+  The gateway prices it as luna, which steps there, so a huge prompt reserved
+  less than it would be quoted. The price rows for all four ids stay for
+  pins, and the retirement test checks each one covers both its successor and
+  its last listed rate.
+
 ### Changed — `blockrun_search` reserves the flat price on Arc too
 
 - arc.blockrun.ai now charges Grok Live Search the flat $0.08 + $0.001 fee
