@@ -120,7 +120,7 @@ Do not compute a price. Two things have gone wrong historically by doing so:
   the decoded `payment-required` header, not the human-readable JSON next to it.
 
 So: read the 402 for the real amount, `blockrun_models` for live per-token pricing, and
-<https://blockrun.ai/llms.txt> for the current catalog.
+<https://blockrun.ai/llms-full.txt> for the current catalog.
 
 ## The x402 round trip, when calling HTTP directly
 
