@@ -1,0 +1,12 @@
+{
+  "name": "blockrun",
+  "version": "0.60.3",
+  "description": "Pay-per-call AI models, image, video and music generation, web search, prediction markets, crypto data and multi-chain RPC for your agent, paid in USDC over x402 from a local wallet, or with a BlockRun API key. Free models need no wallet.",
+  "mcpServers": {
+    "blockrun": {
+      "command": "npx",
+      "args": ["-y", "@blockrun/mcp@latest"]
+    }
+  },
+  "contextFileName": "skills/blockrun/SKILL.md"
+}

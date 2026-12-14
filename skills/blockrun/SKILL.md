@@ -33,7 +33,7 @@ changed, because each one was a typed copy. Read prices from a live source inste
 | Per-token model pricing | `blockrun_models` |
 | What a call will reserve, and whether it fits the budget | `blockrun_quote` — free, before the call |
 | What a call will actually cost | the `402` response — it carries the real amount |
-| Full endpoint catalog with prices | <https://blockrun.ai/llms.txt> (Base) · <https://sol.blockrun.ai/llms.txt> (Solana) |
+| Full endpoint catalog with prices | <https://blockrun.ai/llms-full.txt> (Base; <https://blockrun.ai/llms.txt> is the site index) · <https://sol.blockrun.ai/llms.txt> (Solana) |
 
 The tool descriptions in the MCP server carry the published base prices too; they are typed by hand and verified against live 402 quotes by `npm run verify:prices`, and the 402 header is what actually gets charged.
 
