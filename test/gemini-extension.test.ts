@@ -23,3 +23,23 @@ test("gemini-extension.json starts the published server and names a context file
   // Gemini reads the description raw: no brand-number markers in it.
   assert.doesNotMatch(ext.description, /<!--/);
 });
+
+/**
+ * The Cursor (Grok Build) plugin manifest, submitted at
+ * cursor.com/marketplace/publish (curated, manually reviewed, open source
+ * only). Same version and server as the Gemini manifest.
+ */
+const cursor = JSON.parse(readFileSync(".cursor-plugin/plugin.json", "utf8"));
+
+test(".cursor-plugin/plugin.json carries the package version and the published server", () => {
+  assert.equal(cursor.version, pkg.version, "bump .cursor-plugin/plugin.json's version with package.json");
+  assert.match(cursor.name, /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/);
+  assert.deepEqual(cursor.mcpServers.blockrun, ext.mcpServers.blockrun);
+});
+
+test(".cursor-plugin/plugin.json lists only skills that exist and are not retired", () => {
+  for (const dir of cursor.skills) {
+    assert.ok(existsSync(`${dir}/SKILL.md`), dir);
+    assert.doesNotMatch(readFileSync(`${dir}/SKILL.md`, "utf8").slice(0, 400), /RETIRED/, dir);
+  }
+});

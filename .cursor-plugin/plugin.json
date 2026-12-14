@@ -1,0 +1,31 @@
+{
+  "name": "blockrun",
+  "description": "Pay-per-call AI models, image, video and music generation, web search, prediction markets, crypto data and multi-chain RPC for your agent, paid in USDC over x402 from a local wallet, or with a BlockRun API key. Free models need no wallet.",
+  "version": "0.60.3",
+  "author": { "name": "BlockRun", "email": "hello@blockrun.ai" },
+  "homepage": "https://blockrun.ai",
+  "repository": "https://github.com/BlockRunAI/blockrun-mcp",
+  "license": "MIT",
+  "keywords": ["mcp", "llm", "x402", "usdc", "image-generation", "web-search", "prediction-markets", "crypto"],
+  "logo": "https://blockrun.ai/icon.svg",
+  "skills": [
+    "./skills/blockrun",
+    "./skills/blockrun-setup",
+    "./skills/blockrun-debug",
+    "./skills/blockrun-upgrade",
+    "./skills/search",
+    "./skills/exa-research",
+    "./skills/crypto-data",
+    "./skills/prediction-markets",
+    "./skills/image-prompting",
+    "./skills/rpc",
+    "./skills/modal",
+    "./skills/decide"
+  ],
+  "mcpServers": {
+    "blockrun": {
+      "command": "npx",
+      "args": ["-y", "@blockrun/mcp@latest"]
+    }
+  }
+}
