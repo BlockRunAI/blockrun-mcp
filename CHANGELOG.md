@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **`blockrun_wallet` — optional swap or bridge for low balances.** On Base
+  and Solana, the panel can open Bitpont to source native USDC without
+  sending the wallet address or balance. Arc no longer displays a Base
+  card top-up label.
+
 ## 0.60.3
 
 ### Fixed — gpt-5.6-sol and gpt-5.6-sol-pro reserve their live $5/$30
