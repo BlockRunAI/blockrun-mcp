@@ -61,7 +61,7 @@ function renderOnramp(url: string, text: string): void {
   );
 }
 
-function renderFunding(s: Status): HTMLElement | string {
+function renderFunding(s: Status): HTMLElement | "" {
   const options = fundingOptions(s, Boolean(app.getHostCapabilities()?.openLinks));
   if (!options.length) return "";
 
@@ -69,6 +69,7 @@ function renderFunding(s: Status): HTMLElement | string {
   const buttons = options.map(({ label, url }) => {
     const button = el("button", { class: "small" }, label) as HTMLButtonElement;
     button.addEventListener("click", async () => {
+      if (!button.isConnected) return;
       message.textContent = "";
       setBusy(button, true);
       try {
@@ -92,6 +93,31 @@ function renderFunding(s: Status): HTMLElement | string {
 function renderStatus(s: Status): void {
   subtitle.textContent = `Paying on ${s.network} · self-custody · pay-per-call`;
   const note = el("div", { class: "note", hidden: "" });
+  const funding = renderFunding(s);
+  const refresh = el("button", { class: "small" }, "Refresh") as HTMLButtonElement;
+
+  // Withdraw the old market before switching. A failed switch can leave the
+  // server on either network, so only a new status can restore the offer.
+  async function updateStatus(chain?: "base" | "solana") {
+    if (!refresh.isConnected || refresh.disabled) return;
+    if (funding) funding.remove();
+    setBusy(refresh, true, "…");
+    try {
+      if (chain) {
+        const switched = await call({ action: "chain", chain });
+        if (switched.isError) throw new Error(resultText(switched));
+      }
+      const result = await call({ action: "status" });
+      if (refresh.isConnected) render(result);
+    } catch (e) {
+      note.hidden = false;
+      note.className = "note err";
+      note.textContent = String((e as Error).message ?? e);
+    } finally {
+      setBusy(refresh, false, "Refresh");
+    }
+  }
+  refresh.addEventListener("click", () => { void updateStatus(); });
 
   const chainCard = (chain: "base" | "solana") => {
     const w = s.wallets[chain];
@@ -102,12 +128,10 @@ function renderStatus(s: Status): void {
     useBtn.disabled = active;
     if (active) useBtn.className = "pill active";
     useBtn.addEventListener("click", async () => {
+      if (active || refresh.disabled) return;
       setBusy(useBtn, true, "Switching…");
-      try {
-        const r = await call({ action: "chain", chain });
-        if (r.isError) { note.hidden = false; note.className = "note err"; note.textContent = resultText(r); setBusy(useBtn, false, `Use ${chain}`); return; }
-        render(await call({ action: "status" }));
-      } catch (e) { note.hidden = false; note.className = "note err"; note.textContent = String((e as Error).message ?? e); setBusy(useBtn, false); }
+      try { await updateStatus(chain); }
+      finally { setBusy(useBtn, false, chain === "base" ? "Use Base" : "Use Solana"); }
     });
 
     const copy = el("button", { class: "small" }, "Copy") as HTMLButtonElement;
@@ -146,13 +170,11 @@ function renderStatus(s: Status): void {
   });
   const explorer = el("button", { class: "small" }, s.explorerLabel || "Explorer") as HTMLButtonElement;
   explorer.addEventListener("click", () => { void app.openLink({ url: s.explorerUrl }); });
-  const refresh = el("button", { class: "small" }, "Refresh") as HTMLButtonElement;
-  refresh.addEventListener("click", async () => { setBusy(refresh, true, "…"); try { render(await call({ action: "status" })); } finally { setBusy(refresh, false, "Refresh"); } });
 
   body.replaceChildren(
     el("div", { class: "chains" }, chainCard("base"), chainCard("solana")),
     s.isNew ? el("div", { class: "note warn" }, "New wallet on the active chain — fund it before paid calls.") : "",
-    renderFunding(s),
+    funding,
     note,
     el("div", { class: "row end", style: "margin-top:10px" }, refresh, explorer, buy),
   );
