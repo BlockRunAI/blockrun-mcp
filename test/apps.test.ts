@@ -155,10 +155,22 @@ test("low balances offer only fixed USDC routes for the active network", async (
   assert.deepEqual(base.map(r => r.url), [
     "https://www.bitpont.com/swap/base/eth/usdc/#swap-workspace",
     "https://www.bitpont.com/bridge/arbitrum/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/ethereum/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/optimism/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/polygon/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/avalanche/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/solana/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/evm-56/usdc/base/usdc/#bridgeTicket",
   ]);
   assert.deepEqual(sol.map(r => r.url), [
     "https://www.bitpont.com/swap/sol/usdc/#swap-workspace",
     "https://www.bitpont.com/bridge/arbitrum/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/base/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/ethereum/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/optimism/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/polygon/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/avalanche/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/evm-56/usdc/solana/usdc/#bridgeTicket",
   ]);
   const html = readAppHtml("wallet");
   for (const route of [...base, ...sol]) assert.ok(html.includes(route.url), route.label);
