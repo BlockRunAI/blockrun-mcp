@@ -63,4 +63,19 @@ test("the wallet withdraws stale funding options until a fresh status arrives", 
   resolve(status);
   await setImmediate();
   assert.match(subtitle.textContent, /Paying on Solana/);
+
+  // A delayed return from a fallback or card view must also respect host updates.
+  for (const [label, view] of [
+    ["Show balances", { isError: true }],
+    ["Back to balances", { onramp_url: "https://example.invalid" }],
+  ] as const) {
+    app.ontoolresult(view);
+    const previous = buttons.get(label)!;
+    previous.click();
+    previous.isConnected = false;
+    app.ontoolresult({ ...wallets.solana, wallets, activeChain: "solana", network: "Solana" });
+    resolve(status);
+    await setImmediate();
+    assert.match(subtitle.textContent, /Paying on Solana/, label);
+  }
 });

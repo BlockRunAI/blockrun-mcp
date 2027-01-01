@@ -42,10 +42,26 @@ function render(r: ToolResult): void {
   renderFallback(resultText(r), Boolean(r.isError));
 }
 
+function balancesButton(label: string): HTMLButtonElement {
+  const button = el("button", { class: "small" }, label) as HTMLButtonElement;
+  button.addEventListener("click", async () => {
+    if (!button.isConnected || button.disabled) return;
+    setBusy(button, true, "Loading…");
+    try {
+      const result = await call({ action: "status" });
+      if (button.isConnected) render(result);
+    } catch (e) {
+      if (button.isConnected) renderFallback(String((e as Error).message ?? e), true);
+    } finally {
+      setBusy(button, false, label);
+    }
+  });
+  return button;
+}
+
 function renderFallback(text: string, isError: boolean): void {
   subtitle.textContent = isError ? "Error" : "";
-  const refresh = el("button", { class: "small" }, "Show balances") as HTMLButtonElement;
-  refresh.addEventListener("click", async () => { setBusy(refresh, true, "Loading…"); try { render(await call({ action: "status" })); } finally { setBusy(refresh, false, "Show balances"); } });
+  const refresh = balancesButton("Show balances");
   body.replaceChildren(el("pre", { class: `fallback${isError ? " err" : ""}` }, text || "(empty result)"), el("div", { class: "row end", style: "margin-top:10px" }, refresh));
 }
 
@@ -53,8 +69,7 @@ function renderOnramp(url: string, text: string): void {
   subtitle.textContent = "Card top-up";
   const open = el("button", { class: "primary" }, "Open Coinbase Onramp") as HTMLButtonElement;
   open.addEventListener("click", () => { void app.openLink({ url }); });
-  const back = el("button", { class: "small" }, "Back to balances") as HTMLButtonElement;
-  back.addEventListener("click", async () => { setBusy(back, true); render(await call({ action: "status" })); });
+  const back = balancesButton("Back to balances");
   body.replaceChildren(
     el("div", { class: "note" }, text),
     el("div", { class: "row end", style: "margin-top:10px" }, back, open),
