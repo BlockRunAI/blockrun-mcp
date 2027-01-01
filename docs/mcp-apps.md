@@ -60,8 +60,17 @@ was placed.
 | Refresh | `blockrun_wallet action:"status"` |
 | Buy USDC with card | `blockrun_wallet action:"deposit"` → opens the one-time Coinbase Onramp link via the host (`ui/open-link`) |
 | Basescan / Solscan | `ui/open-link` to the explorer |
+| Swap / bridge | `ui/open-link` to Bitpont for a manually selected route |
 | Copy | clipboard (`permissions.clipboardWrite` is requested on the resource) |
 | QR | generated in the panel; same EIP-681 / Solana Pay encoding as `action:"qr"` |
+
+For a known active Base or Solana balance below 1 USDC, hosts that support
+opening links show an optional swap or bridge. Swap ETH on Base or SOL on
+Solana, or bridge USDC from Arbitrum. The link contains no wallet address,
+balance or amount. Review the quote, recipient and network fees on Bitpont.
+If you proceed, receive native USDC in your own wallet and transfer it on
+the active network to the address shown in the panel. Keep gas for this
+second transfer. **Refresh** checks the balance, not the swap or bridge.
 
 ## Profiles
 

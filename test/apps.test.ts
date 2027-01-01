@@ -146,3 +146,47 @@ test("the built card carries the duplicate-submit guards, not just the stale-amo
   assert.ok(order.includes("MAY already be live at the exchange"), "ambiguous failure must warn, not re-arm");
   assert.ok(order.includes("Outcome unknown"), "the disabled Place button explains itself");
 });
+
+test("low balances offer only fixed USDC routes for the active network", async () => {
+  const { fundingOptions } = await import("../apps/wallet-funding.js");
+  const wallets = { base: { address: "evm", balance: 0 }, solana: { address: "sol", balance: 0.99 } };
+  const base = fundingOptions({ ...wallets.base, wallets, activeChain: "base", network: "Base" }, true);
+  const sol = fundingOptions({ ...wallets.solana, wallets, activeChain: "solana", network: "Solana" }, true);
+  assert.deepEqual(base.map(r => r.url), [
+    "https://www.bitpont.com/swap/base/eth/usdc/#swap-workspace",
+    "https://www.bitpont.com/bridge/arbitrum/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/ethereum/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/optimism/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/polygon/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/avalanche/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/solana/usdc/base/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/evm-56/usdc/base/usdc/#bridgeTicket",
+  ]);
+  assert.deepEqual(sol.map(r => r.url), [
+    "https://www.bitpont.com/swap/sol/usdc/#swap-workspace",
+    "https://www.bitpont.com/bridge/arbitrum/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/base/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/ethereum/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/optimism/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/polygon/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/avalanche/usdc/solana/usdc/#bridgeTicket",
+    "https://www.bitpont.com/bridge/evm-56/usdc/solana/usdc/#bridgeTicket",
+  ]);
+  const html = readAppHtml("wallet");
+  for (const route of [...base, ...sol]) assert.ok(html.includes(route.url), route.label);
+});
+
+test("no swap or bridge on Arc, mismatched data, unsupported hosts or without a known low balance", async () => {
+  const { fundingOptions } = await import("../apps/wallet-funding.js");
+  const wallets = { base: { address: "evm", balance: 0 }, solana: { address: "sol", balance: 0 } };
+  const s = { ...wallets.base, wallets, activeChain: "base" as const, network: "Base" };
+  assert.deepEqual(fundingOptions(s, false), []);
+  assert.deepEqual(fundingOptions({ ...s, activeChain: "arc", network: "Arc" }, true), []);
+  assert.deepEqual(fundingOptions({ ...s, network: "Arc" }, true), []);
+  assert.deepEqual(fundingOptions({ ...s, address: "other" }, true), []);
+  assert.deepEqual(fundingOptions({ ...s, balance: 0.5 }, true), []);
+  for (const balance of [null, NaN, -1, 1, 10]) {
+    const base = { ...s.wallets.base, balance };
+    assert.deepEqual(fundingOptions({ ...s, balance, wallets: { ...wallets, base } }, true), []);
+  }
+});

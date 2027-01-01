@@ -6,15 +6,12 @@
 // tools/call on blockrun_wallet through the host.
 import QRCode from "qrcode";
 import { $, autoSize, bootApp, copyText, el, resultText, setBusy, shortAddr, structured, type ToolResult } from "./shared";
+import { fundingOptions, type FundingStatus } from "./wallet-funding";
 
-interface Status {
-  activeChain: "base" | "solana";
-  address: string;
-  balance: number | null;
+interface Status extends FundingStatus {
   explorerUrl: string;
   explorerLabel: string;
   isNew?: boolean;
-  wallets: { base: { address: string; balance: number | null }; solana: { address: string; balance: number | null } };
 }
 
 // Payment-request URIs, same encoding as src/utils/qr.ts (EIP-681 on Base,
@@ -45,10 +42,26 @@ function render(r: ToolResult): void {
   renderFallback(resultText(r), Boolean(r.isError));
 }
 
+function balancesButton(label: string): HTMLButtonElement {
+  const button = el("button", { class: "small" }, label) as HTMLButtonElement;
+  button.addEventListener("click", async () => {
+    if (!button.isConnected || button.disabled) return;
+    setBusy(button, true, "Loading…");
+    try {
+      const result = await call({ action: "status" });
+      if (button.isConnected) render(result);
+    } catch (e) {
+      if (button.isConnected) renderFallback(String((e as Error).message ?? e), true);
+    } finally {
+      setBusy(button, false, label);
+    }
+  });
+  return button;
+}
+
 function renderFallback(text: string, isError: boolean): void {
   subtitle.textContent = isError ? "Error" : "";
-  const refresh = el("button", { class: "small" }, "Show balances") as HTMLButtonElement;
-  refresh.addEventListener("click", async () => { setBusy(refresh, true, "Loading…"); try { render(await call({ action: "status" })); } finally { setBusy(refresh, false, "Show balances"); } });
+  const refresh = balancesButton("Show balances");
   body.replaceChildren(el("pre", { class: `fallback${isError ? " err" : ""}` }, text || "(empty result)"), el("div", { class: "row end", style: "margin-top:10px" }, refresh));
 }
 
@@ -56,17 +69,70 @@ function renderOnramp(url: string, text: string): void {
   subtitle.textContent = "Card top-up";
   const open = el("button", { class: "primary" }, "Open Coinbase Onramp") as HTMLButtonElement;
   open.addEventListener("click", () => { void app.openLink({ url }); });
-  const back = el("button", { class: "small" }, "Back to balances") as HTMLButtonElement;
-  back.addEventListener("click", async () => { setBusy(back, true); render(await call({ action: "status" })); });
+  const back = balancesButton("Back to balances");
   body.replaceChildren(
     el("div", { class: "note" }, text),
     el("div", { class: "row end", style: "margin-top:10px" }, back, open),
   );
 }
 
+function renderFunding(s: Status): HTMLElement | "" {
+  const options = fundingOptions(s, Boolean(app.getHostCapabilities()?.openLinks));
+  if (!options.length) return "";
+
+  const message = el("div", { role: "status" });
+  const buttons = options.map(({ label, url }) => {
+    const button = el("button", { class: "small" }, label) as HTMLButtonElement;
+    button.addEventListener("click", async () => {
+      if (!button.isConnected) return;
+      message.textContent = "";
+      setBusy(button, true);
+      try {
+        const result = await app.openLink({ url });
+        if (result.isError) message.textContent = "Link not opened.";
+      } catch {
+        message.textContent = "Link not opened.";
+      } finally {
+        setBusy(button, false);
+      }
+    });
+    return button;
+  });
+  return el("details", { class: "note" },
+    el("summary", { style: "cursor:pointer" }, `Swap or bridge to USDC on ${s.network} with Bitpont`),
+    el("p", {}, `External site. Review the recipient and fees before signing. Receive native USDC in your own wallet, then send it on ${s.network} to the active address above. Keep gas for the transfer. Use Refresh to check arrival.`),
+    el("div", { class: "row" }, ...buttons), message,
+  );
+}
+
 function renderStatus(s: Status): void {
-  subtitle.textContent = `Paying on ${s.activeChain === "solana" ? "Solana" : "Base"} · self-custody · pay-per-call`;
+  subtitle.textContent = `Paying on ${s.network} · self-custody · pay-per-call`;
   const note = el("div", { class: "note", hidden: "" });
+  const funding = renderFunding(s);
+  const refresh = el("button", { class: "small" }, "Refresh") as HTMLButtonElement;
+
+  // Withdraw the old market before switching. A failed switch can leave the
+  // server on either network, so only a new status can restore the offer.
+  async function updateStatus(chain?: "base" | "solana") {
+    if (!refresh.isConnected || refresh.disabled) return;
+    if (funding) funding.remove();
+    setBusy(refresh, true, "…");
+    try {
+      if (chain) {
+        const switched = await call({ action: "chain", chain });
+        if (switched.isError) throw new Error(resultText(switched));
+      }
+      const result = await call({ action: "status" });
+      if (refresh.isConnected) render(result);
+    } catch (e) {
+      note.hidden = false;
+      note.className = "note err";
+      note.textContent = String((e as Error).message ?? e);
+    } finally {
+      setBusy(refresh, false, "Refresh");
+    }
+  }
+  refresh.addEventListener("click", () => { void updateStatus(); });
 
   const chainCard = (chain: "base" | "solana") => {
     const w = s.wallets[chain];
@@ -77,12 +143,10 @@ function renderStatus(s: Status): void {
     useBtn.disabled = active;
     if (active) useBtn.className = "pill active";
     useBtn.addEventListener("click", async () => {
+      if (active || refresh.disabled) return;
       setBusy(useBtn, true, "Switching…");
-      try {
-        const r = await call({ action: "chain", chain });
-        if (r.isError) { note.hidden = false; note.className = "note err"; note.textContent = resultText(r); setBusy(useBtn, false, `Use ${chain}`); return; }
-        render(await call({ action: "status" }));
-      } catch (e) { note.hidden = false; note.className = "note err"; note.textContent = String((e as Error).message ?? e); setBusy(useBtn, false); }
+      try { await updateStatus(chain); }
+      finally { setBusy(useBtn, false, chain === "base" ? "Use Base" : "Use Solana"); }
     });
 
     const copy = el("button", { class: "small" }, "Copy") as HTMLButtonElement;
@@ -111,22 +175,21 @@ function renderStatus(s: Status): void {
   // a plain-text fallback explaining it is not available. Say what this chain
   // can actually do.
   const onSolana = s.activeChain === "solana";
-  const buyLabel = onSolana ? "Fund with USDC (SPL)" : "Buy USDC with card";
+  const buyLabel = onSolana ? "Fund with USDC (SPL)" : s.activeChain === "arc" ? "Fund with USDC on Arc" : "Buy USDC with card";
   const buy = el("button", { class: "primary" }, buyLabel) as HTMLButtonElement;
   if (onSolana) buy.title = "Card top-up is Base-only — this shows your Solana address and QR to send USDC (SPL) to.";
   buy.addEventListener("click", async () => {
-    setBusy(buy, true, onSolana ? "Fetching address…" : "Minting link…");
+    setBusy(buy, true, s.activeChain === "base" ? "Minting link…" : "Fetching instructions…");
     try { render(await call({ action: "deposit" })); } catch (e) { note.hidden = false; note.className = "note err"; note.textContent = String((e as Error).message ?? e); }
     finally { setBusy(buy, false, buyLabel); }
   });
   const explorer = el("button", { class: "small" }, s.explorerLabel || "Explorer") as HTMLButtonElement;
   explorer.addEventListener("click", () => { void app.openLink({ url: s.explorerUrl }); });
-  const refresh = el("button", { class: "small" }, "Refresh") as HTMLButtonElement;
-  refresh.addEventListener("click", async () => { setBusy(refresh, true, "…"); try { render(await call({ action: "status" })); } finally { setBusy(refresh, false, "Refresh"); } });
 
   body.replaceChildren(
     el("div", { class: "chains" }, chainCard("base"), chainCard("solana")),
     s.isNew ? el("div", { class: "note warn" }, "New wallet on the active chain — fund it before paid calls.") : "",
+    funding,
     note,
     el("div", { class: "row end", style: "margin-top:10px" }, refresh, explorer, buy),
   );
